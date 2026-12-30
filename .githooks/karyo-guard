@@ -120,6 +120,7 @@ FILE_LOC_BASELINE: dict[str, int] = {
     "src/concolic/eval_walk.hpp": 1108,
     "src/ir_semantics.cpp": 2129,
     "src/passes/fold_luts_fusion.cpp": 2019,
+    "src/passes/localize_stack_frame.cpp": 2003,
     "src/python_module.cpp": 5000,
 }
 

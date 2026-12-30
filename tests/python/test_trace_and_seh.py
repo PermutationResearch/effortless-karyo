@@ -47,7 +47,7 @@ def test_trace_cfg_only_contains_executed_path(tmp_path: Path) -> None:
     assert cfg_b.blocks[va].successors == [va + 0xA]
     assert va + 5 not in cfg_b.blocks
 
-    lifted = proj.lift_trace(va, nonzero)
+    lifted = proj.lift_trace_cfg(va, nonzero)
     ok, err = lifted.verify()
     assert ok, err
     assert "bb_140001005" in lifted.text

@@ -92,7 +92,7 @@ def test_lifted_edges_reports_dropped_observed_edge(tmp_path: Path) -> None:
     emu = proj.emulate(va, regs={"rcx": 3})
     assert emu.halted_cleanly
     observed = karyo.replay.trace_edges(proj, emu)
-    ir = proj.lift_trace(va, emu)
+    ir = proj.lift_trace_cfg(va, emu)
     assert observed <= karyo.replay.lifted_edges(ir)
 
     # Drop the conditional takeover edge by folding the observed branch to its

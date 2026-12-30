@@ -211,7 +211,7 @@ def replay_trace(
         return ReplayCaseResult(False, f"emulation did not halt cleanly: {emu.error}", 0, 0, (), None)
 
     observed = trace_edges(project, emu)
-    ir = project.lift_trace(va, emu, **(lift_kwargs or {}))
+    ir = project.lift_trace_cfg(va, emu, **(lift_kwargs or {}))
     ok, err = ir.verify()
     if not ok:
         return ReplayCaseResult(
@@ -351,7 +351,7 @@ def replay_corpus(
                     lst.append(int(dst))
         observed |= trace_edges(project, emu)
 
-    ir = project.lift_trace(va, merged_pcs, extra_edges=extra_edges or None, **(lift_kwargs or {}))
+    ir = project.lift_trace_cfg(va, merged_pcs, extra_edges=extra_edges or None, **(lift_kwargs or {}))
     ok, err = ir.verify()
     if not ok:
         return CorpusReplayReport(

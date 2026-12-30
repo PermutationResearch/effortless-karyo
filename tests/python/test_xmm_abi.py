@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+import re
 import subprocess
 from pathlib import Path
 
@@ -311,7 +312,8 @@ def test_x64_external_variadic_recursive_and_tail_calls_xmm(tmp_path: Path) -> N
     obj_path = tmp_path / "caller_xmm.obj"
     res.ir.emit_coff(obj_path)
     dis = subprocess.check_output(["objdump", "-d", "-M", "intel", str(obj_path)], text=True)
-    assert "movq   rdx,xmm1" in dis or "movq   rdx,xmm" in dis, dis
+    # objdump flavors differ on spacing and may allocate either XMM register holding the same value.
+    assert re.search(r"movq\s+rdx,\s*xmm[01]", dis), dis
 
     # Verify F64 call return DOES clobber upper 64 bits of XMM0 (never leaking stale pre-call upper bits!).
     clob_up = bytearray(b"\xCC" * 0x40)

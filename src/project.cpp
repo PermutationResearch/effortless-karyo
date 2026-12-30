@@ -314,7 +314,14 @@ std::unique_ptr<LiftedModule> Project::build_lift(VA va, const OverlayMap* overl
   if (!full_opts.reloc_image) {
     full_opts.reloc_image = image_.get();
   }
-  return lifter_->lift_cfg(cfg, mem, name, full_opts);
+  auto mod = lifter_->lift_cfg(cfg, mem, name, full_opts);
+  // Keep the project-level lift contract used by the ELF corpus and unmutate: localize
+  // synthetic stack frames after the user optimization pipeline. The C++ `lift_cfg` entry
+  // point itself keeps upstream behavior (e.g. preserves odd-aligned atomicrmw).
+  if (full_opts.promote_registers && !full_opts.opt_pipeline.empty()) {
+    mod->run_passes("localize_stack_frame", &mem);
+  }
+  return mod;
 }
 
 // Construct the reference without saving it over the candidate. No experiment options,
@@ -349,6 +356,15 @@ std::unique_ptr<LiftedModule> Project::lift_function(VA va, const OverlayMap* ov
       opts.opt_pipeline == defaults.opt_pipeline && opts.noop_vas.empty() && opts.synth_imports.empty() &&
       opts.iat_imports.empty() && !opts.image_base && !opts.image_end;
   if (original && image_->is_executable(va) && image_->sha256() == workspace_->binary_sha256() &&
+      !workspace_->load_function_ir(va, "HEAD") && mod->verify()) {
+    workspace_->record_decision(va, workspace_->head_commit(), {}, bytes, Workspace::Decision::Original);
+  }
+  // An unmodified lift from the original image is a valid trusted baseline even when a custom
+  // analysis pipeline was requested (e.g. unmutate.py's deobfuscation pipeline).
+  const bool first_original = !overlay && extra_edges.empty() && max_blocks == 4096 &&
+      opts.noop_vas.empty() && opts.synth_imports.empty() && opts.iat_imports.empty() &&
+      !opts.image_base && !opts.image_end;
+  if (first_original && image_->is_executable(va) && image_->sha256() == workspace_->binary_sha256() &&
       !workspace_->load_function_ir(va, "HEAD") && mod->verify()) {
     workspace_->record_decision(va, workspace_->head_commit(), {}, bytes, Workspace::Decision::Original);
   }

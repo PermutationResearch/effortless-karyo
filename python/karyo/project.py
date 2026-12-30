@@ -288,7 +288,7 @@ class Project:
         ov_handle = overlay._handle if overlay is not None else None
         return self._handle.build_trace_cfg(pcs, ov_handle, extra_edges, int(max_blocks))
 
-    def lift_trace(
+    def lift_trace_cfg(
         self,
         va_or_fn: Union[int, "Function"],
         executed_pcs: Any,
