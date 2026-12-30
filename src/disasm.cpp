@@ -438,6 +438,113 @@ CFG Disassembler::build_cfg(const OverlayMap& mem, VA entry_va,
   return build_cfg_impl(*this, mem, entry_va, extra_edges, max_blocks, kMaxInsnsPerFunc, nullptr);
 }
 
+CFG Disassembler::build_trace_cfg(const OverlayMap& mem, const std::vector<VA>& executed_pcs,
+                                  const std::unordered_map<VA, std::vector<VA>>& extra_edges,
+                                  size_t max_blocks) const {
+  CFG cfg;
+  if (executed_pcs.empty()) return cfg;
+  cfg.entry_va = executed_pcs.front();
+
+  std::map<VA, InstructionInfo> insns;
+  std::map<VA, std::vector<VA>> observed_succ;
+  auto add_succ = [&](VA from, VA to) {
+    auto& v = observed_succ[from];
+    if (std::find(v.begin(), v.end(), to) == v.end()) v.push_back(to);
+  };
+
+  for (size_t i = 0; i < executed_pcs.size(); ++i) {
+    const VA pc = executed_pcs[i];
+    if (mem.is_mapped(pc) && !insns.contains(pc)) {
+      auto ii = decode_one(mem, pc);
+      if (ii && ii->length != 0) insns.emplace(pc, std::move(*ii));
+    }
+    if (i + 1 < executed_pcs.size() && mem.is_mapped(executed_pcs[i + 1])) {
+      add_succ(pc, executed_pcs[i + 1]);
+    }
+  }
+  for (const auto& [from, targets] : extra_edges) {
+    for (VA to : targets) {
+      if (mem.is_mapped(to)) add_succ(from, to);
+    }
+  }
+
+  auto is_terminator = [](const InstructionInfo& ii) {
+    if (ii.is_ret || ii.is_branch || ii.is_call) return true;
+    if (ii.mnemonic == "int3" || ii.mnemonic == "ud2" || ii.mnemonic == "hlt") return true;
+    if (ii.mnemonic == "int" && !ii.operands.empty() && ii.operands[0].type == "imm" &&
+        ii.operands[0].imm == 0x29)
+      return true;
+    return false;
+  };
+
+  // Leaders are trace entry, targets reached by a trace edge from a terminator, and points
+  // reached by more than one distinct observed predecessor (join points).
+  std::set<VA> leaders;
+  leaders.insert(executed_pcs.front());
+  for (const auto& [from, targets] : observed_succ) {
+    auto iit = insns.find(from);
+    if (iit == insns.end()) continue;
+    if (is_terminator(iit->second)) {
+      for (VA to : targets) leaders.insert(to);
+    }
+  }
+  std::map<VA, size_t> pred_count;
+  for (const auto& [from, targets] : observed_succ) {
+    for (VA to : targets) ++pred_count[to];
+  }
+  for (const auto& [to, count] : pred_count) {
+    if (count > 1 && insns.contains(to)) leaders.insert(to);
+  }
+
+  for (VA leader : leaders) {
+    if (!insns.contains(leader)) continue;
+    BasicBlock bb;
+    bb.start_va = leader;
+    VA cur = leader;
+    while (true) {
+      auto it = insns.find(cur);
+      if (it == insns.end()) break;
+      const InstructionInfo& ii = it->second;
+      bb.instructions.push_back(ii);
+      const VA next_va = cur + ii.length;
+      bb.end_va = next_va;
+      if (is_terminator(ii)) {
+        if (ii.is_ret) bb.is_return_block = true;
+        if ((ii.is_branch || ii.is_call) && ii.is_indirect) bb.has_indirect_branch = true;
+        break;
+      }
+      if (!insns.contains(next_va) || leaders.contains(next_va)) {
+        if (insns.contains(next_va)) bb.successors.push_back(next_va);
+        break;
+      }
+      cur = next_va;
+    }
+    if (bb.instructions.empty()) continue;
+    const VA last = bb.instructions.back().va;
+    if (auto sit = observed_succ.find(last); sit != observed_succ.end()) {
+      for (VA to : sit->second) {
+        if (insns.contains(to) && std::find(bb.successors.begin(), bb.successors.end(), to) == bb.successors.end())
+          bb.successors.push_back(to);
+      }
+    }
+    if (cfg.blocks.size() >= max_blocks) {
+      cfg.budget_truncated = true;
+      break;
+    }
+    if (bb.has_indirect_branch && bb.successors.empty()) cfg.unresolved_indirect_blocks.push_back(bb.start_va);
+    cfg.blocks.emplace(bb.start_va, std::move(bb));
+  }
+
+  for (auto& [va, bb] : cfg.blocks) {
+    bb.successors.erase(
+        std::remove_if(bb.successors.begin(), bb.successors.end(), [&](VA s) { return !cfg.blocks.contains(s); }),
+        bb.successors.end());
+  }
+  cfg.reachable_leaders = static_cast<uint32_t>(cfg.blocks.size());
+  cfg.truncated = cfg.budget_truncated || !cfg.unresolved_indirect_blocks.empty();
+  return cfg;
+}
+
 std::vector<FunctionInfo> Disassembler::discover_functions(const PEImage& image, const OverlayMap& mem) const {
   std::map<VA, FunctionInfo> funcs;
 

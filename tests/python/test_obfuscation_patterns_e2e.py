@@ -12,6 +12,8 @@ from pathlib import Path
 import karyo
 from karyo import InputCase, passes
 
+from promotion_checks import assert_rejected
+
 
 def _build_pe64(text_code: bytes, rdata_bytes: bytes = b"\x00" * 0x40) -> bytes:
     """Builds a minimal valid PE32+ with `.text` at 0x140001000 and `.rdata` at 0x140002000."""
@@ -119,7 +121,10 @@ def test_rolling_xor_string_decryption_folds_to_plaintext(tmp_path: Path) -> Non
         )
         assert eq.passed, eq.to_dict()
         assert eq.total_insns_b < eq.total_insns_a
-        exp.commit("Unrolled rolling-key XOR string decryption with sound alias-guarded overlay folding")
+        assert_rejected(
+            proj, exp, "Unrolled rolling-key XOR string decryption with sound alias-guarded overlay folding",
+            {0x140001000: "unknown"}, reason="overlay change outside IR proof",
+        )
 
     # Sanity-check `decrypt_wrapper` in Unicorn emulation: buffer receives plaintext and returns rolling hash.
     expected_sum = 0

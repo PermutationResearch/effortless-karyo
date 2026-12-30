@@ -18,6 +18,9 @@ class PEImage {
   static std::shared_ptr<PEImage> load_bytes(const std::vector<uint8_t>& bytes, const std::string& name = "<memory>");
   static std::shared_ptr<PEImage> from_raw_code(Arch arch, VA image_base, VA code_va, const std::vector<uint8_t>& code,
                                                 const std::string& name = "<raw>");
+  /// First-rung ELF loader: little-endian x86-64 ET_EXEC with exactly one RWX PT_LOAD,
+  /// no section headers, no relocations, no dynamic linking.
+  static std::shared_ptr<PEImage> load_elf_bytes(const std::vector<uint8_t>& bytes, const std::string& name);
 
   Arch arch() const { return arch_; }
   VA image_base() const { return image_base_; }

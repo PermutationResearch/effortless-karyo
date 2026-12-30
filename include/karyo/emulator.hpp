@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -95,6 +96,11 @@ struct EmulationOptions {
   /// Optional VirtualProtect-style page protection overrides applied in order to already-mapped
   /// page-aligned ranges before execution (last-writer-wins). When empty, strict W^X defaults apply.
   std::vector<MemProtectRange> protect_ranges;
+  /// When true (default), x64 CPU faults and CPU exceptions are dispatched through Win64
+  /// `.pdata` / `UNWIND_INFO` C scope tables (`__C_specific_handler`): filters run, `__except`
+  /// targets are entered, and `__finally` funclets run during unwind. When no handler matches,
+  /// the original fault result is preserved.
+  bool dispatch_exceptions = true;
 };
 
 struct EmulationArg {
@@ -124,6 +130,27 @@ struct EmulationInputCase {
   bool compare_primary_ret = true;
 };
 
+struct ExceptionDispatchRecord {
+  /// Windows NTSTATUS exception code (e.g. 0xC0000005 access violation, 0x80000003 breakpoint).
+  uint64_t code = 0;
+  /// Instruction that raised the exception (for `int3`, the `int3` instruction itself).
+  uint64_t fault_pc = 0;
+  /// Faulting data address for memory exceptions when known, else 0.
+  uint64_t fault_addr = 0;
+  /// Index of the handling frame (0 = faulting frame) and its lookup PC.
+  uint32_t frame_index = 0;
+  uint64_t frame_pc = 0;
+  uint64_t frame_rsp = 0;
+  /// `__except` filter that accepted (0 when catch-all or finally-only dispatch).
+  uint64_t filter_va = 0;
+  /// Filter return value when a filter ran.
+  int64_t filter_result = 0;
+  /// `__except` target entered (0 when unhandled/resumed/unwind-only).
+  uint64_t handler_va = 0;
+  /// `"handled"` | `"resumed"` | `"unhandled"`.
+  std::string action;
+};
+
 struct EmulationResult {
   bool halted_cleanly = false;
   bool hit_insn_limit = false;
@@ -141,6 +168,7 @@ struct EmulationResult {
   std::vector<MemWriteEvent> mem_writes;
   std::vector<MemReadEvent> mem_reads;
   std::vector<BreakpointHit> bp_hits;
+  std::vector<ExceptionDispatchRecord> exceptions;
   std::string error;
 
   /// Layers all captured `snapshots` onto `ov` (defaulting to `Constant` for VM bytecode folding).
@@ -159,6 +187,8 @@ struct VectorDiffResult {
   bool patched_halted = false;
   uint64_t orig_insns = 0;
   uint64_t patched_insns = 0;
+  /// Function instructions first reached by this case (when coverage tracking is enabled).
+  uint64_t new_instructions = 0;
   std::string reason;
 };
 
@@ -167,6 +197,11 @@ struct DifferentialTestResult {
   uint32_t vectors_tested = 0;
   uint64_t total_insns_a = 0;
   uint64_t total_insns_b = 0;
+  /// Replay instruction coverage over the static instructions of the function under test.
+  uint64_t instructions_total = 0;
+  uint64_t instructions_covered = 0;
+  bool fully_covered = false;
+  bool trace_truncated = false;
   std::map<std::string, uint64_t> failing_input;
   uint64_t expected_ret = 0;
   uint64_t actual_ret = 0;
@@ -207,7 +242,8 @@ class MicroEmulator {
                                                     const std::vector<EmulationInputCase>& cases,
                                                     const OverlayMap* base_overlay_a = nullptr,
                                                     const OverlayMap* base_overlay_b = nullptr, bool stub_iat = true,
-                                                    size_t max_insns = 100000, const CpuidMap& cpuid = {});
+                                                    size_t max_insns = 100000, const CpuidMap& cpuid = {},
+                                                    const std::unordered_set<VA>* function_instructions = nullptr);
 
   /// Marshals a structured `EmulationInputCase` into `opts` and `ov` (plus optional `mirror_ov`),
   /// allocating buffer arguments at a dynamic conflict-free page-aligned scratch base.

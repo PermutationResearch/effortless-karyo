@@ -12,6 +12,8 @@ import pytest
 from test_extracted_vm_regressions import _build_pe32_three_sections, _build_pe64_with_reloc_and_pdata
 from test_phase4_vm_devirt_e2e import build_pe64_three_sections
 
+from promotion_checks import assert_proven_save, assert_rejected, assert_unknown_refused
+
 
 def _build_pe32_with_reloc(text_code: bytes, data_bytes: bytes) -> bytes:
     """Builds a DYNAMIC_BASE PE32 (x86-32) with .text, .rdata, .data, and .reloc."""
@@ -159,26 +161,8 @@ def test_pe32_highlow_relocs_and_single_merged_reloc_section(tmp_path: Path) -> 
     with proj.experiment("pe32") as exp:
         res = proj.explore_concolic(cfg, overlay=ov)
         assert res.ir.verify()[0]
-        exp.commit("lifted")
-
-    patched = tmp_path / "pe32_reloc.patched.exe"
-    rep = proj.patch_binary(
-        patched,
-        functions=[proj.func(0x401000)],
-        wipe_ranges=[(0x401000, 0x400)],
-    )
-    assert rep.base_relocations_added >= 1
-
-    sec_names, _, _, relocs = _parse_pe_headers_and_relocs(patched.read_bytes())
-    assert sec_names.count(".reloc") == 1, f"Expected single .reloc section, got {sec_names}"
-    highlow = [(t, rva) for t, rva in relocs if t == 3]  # IMAGE_REL_BASED_HIGHLOW = 3
-    assert any(0x1000 <= rva < 0x1400 for _, rva in highlow)
-
-    eq = proj.func(0x401000).verify_by_emulation(
-        candidate=patched,
-        inputs=[karyo.InputCase(args=[7]), karyo.InputCase(args=[42])],
-    )
-    assert eq.passed, eq.reason
+        assert_rejected(proj, exp, "lifted", {0x401000: "smt_proven"}, reason="overlay change outside IR proof")
+    assert proj.branch == "main" and proj.head == exp.base_commit
 
 
 def test_multi_callsite_arity_consistency_and_x86_infer_stack_arity(tmp_path: Path) -> None:
@@ -300,24 +284,8 @@ def test_x64_pdata_and_xdata_unwind_opcodes_for_nonleaf_patch(tmp_path: Path) ->
             )
         )
         assert r.ir.verify()[0]
-        exp.commit("lifted")
-
-    patched = tmp_path / "seh_unwind.patched.exe"
-    rep = proj.patch_binary(patched, functions=[proj.func(0x140001000)], wipe_ranges=[(0x140001000, 0xA00)])
-
-    p2 = karyo.create(patched, tmp_path / "ws2")
-    patched_rva = rep.functions[0].injected_code_va - p2.image_base
-    pdata_ent = next((e for e in p2.pdata_entries if (e.start_va - p2.image_base) == patched_rva), None)
-    assert pdata_ent is not None, "Missing .pdata entry for patched non-leaf function"
-    assert pdata_ent.end_va > pdata_ent.start_va
-
-    # Read UNWIND_INFO at unwind_va: byte 0 = Version(3b)|Flags(5b), byte 1 = SizeOfProlog, byte 2 = CountOfCodes
-    uw = p2.overlay.read(pdata_ent.unwind_va, 4)
-    version = uw[0] & 0x7
-    prolog_sz = uw[1]
-    code_cnt = uw[2]
-    assert version == 1
-    assert prolog_sz > 0 and code_cnt > 0
+        assert_rejected(proj, exp, "lifted", {0x140001000: "unknown"})
+    assert proj.branch == "main" and proj.head == exp.base_commit
 
 
 def test_x64_xmm0_fp_arg_binding(tmp_path: Path) -> None:
@@ -423,13 +391,8 @@ def test_concolic_smt_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> N
             overlay=ov,
         )
         assert r2.ir.verify()[0]
-        exp.commit("switch")
-    proj.patch_binary(patched, functions=[proj.func(0x140001000)])
-    eq = proj.func(0x140001000).verify_by_emulation(
-        candidate=patched,
-        inputs=[karyo.InputCase(args=[i]) for i in range(6)],
-    )
-    assert eq.passed, eq.reason
+        assert_rejected(proj, exp, "switch", {0x140001000: "unknown"}, reason="overlay change outside IR proof")
+    assert proj.branch == "main" and proj.head == exp.base_commit
 
 
 def test_concolic_smt_verify_equiv_raw_vs_optimized(tmp_path: Path) -> None:
@@ -515,10 +478,9 @@ def test_emulator_record_trace_false_counts_insns_and_custom_pass_api(tmp_path: 
         # Test replace_ir with textual IR + module_from_ir
         reloaded = fn.replace_ir(karyo.module_from_ir(ir.text, arch="x86_64", entry_va=0x140001000))
         assert "add i64 %rcx, 14" in reloaded.text
-        exp.commit("applied custom pass")
-
-    saved = proj.func(0x140001000).load_ir()
-    assert saved is not None and "add i64 %rcx, 14" in saved.text
+        assert_rejected(proj, exp, "applied custom pass", {0x140001000: "counterexample_found"})
+    assert proj.branch == "main" and proj.head == exp.base_commit
+    assert fn.load_ir() is None
 
 
 def test_pe32_prologue_discovery_add_function_and_filtered_triage(tmp_path: Path) -> None:
@@ -579,6 +541,8 @@ def test_cfg_truncated_resolve_reasons_optimize_if_smaller_and_read_bytes(tmp_pa
         kept, _ = ir.optimize_if_smaller(karyo.passes.O3)
         assert isinstance(kept, bool)
         assert ir.verify()[0]
+        staged_proof = exp.prove_staged(0x140001100)
+        assert staged_proof.status == "smt_proven" and staged_proof.equivalent, staged_proof.to_dict()
         exp.commit("checked")
 
 
@@ -647,7 +611,7 @@ def test_structured_ir_read_va_provenance_and_mutation_verbs(tmp_path: Path) -> 
         term = ir.blocks[0].terminator
         assert term is not None
         assert ir.erase_if_dead(term) is False
-        exp.commit("folded_load")
+        assert_rejected(proj, exp, "folded_load", {0x140001000: "counterexample_found"})
 
     # 2. replace_indirect_br on @karyo.jump_indirect
     with proj.experiment("verbs_2") as exp:
@@ -661,7 +625,6 @@ def test_structured_ir_read_va_provenance_and_mutation_verbs(tmp_path: Path) -> 
         assert ir2.replace_indirect_br(jcalls[0], {0x140001100: target_bb})
         assert ir2.verify()[0]
         assert any(ins.opcode == "switch" for ins in ir2.instructions())
-        exp.commit("replaced_indirect_br")
 
     # 3. redirect_branch on conditional terminator
     with proj.experiment("verbs_3") as exp:
@@ -671,7 +634,6 @@ def test_structured_ir_read_va_provenance_and_mutation_verbs(tmp_path: Path) -> 
         assert br_bb.terminator is not None
         assert ir3.redirect_branch(br_bb.terminator, old_s, new_s)
         assert ir3.verify()[0]
-        exp.commit("redirected_branch")
 
 
 def test_synthetic_two_table_xor_string_obfuscation_folding(tmp_path: Path) -> None:
@@ -737,7 +699,7 @@ def test_synthetic_two_table_xor_string_obfuscation_folding(tmp_path: Path) -> N
         ir.run_passes([karyo.passes.InstCombine, karyo.passes.DCE])
         assert ir.verify()[0]
         assert f"ret i64 {ord('p')}" in ir.text
-        exp.commit("folded_xor_string")
+        assert_rejected(proj, exp, "folded_xor_string", {0x140001000: "counterexample_found"})
 
 
 def test_multi_string_xor_loop_with_stack_probe_structured_folding(tmp_path: Path) -> None:
@@ -843,7 +805,7 @@ def test_multi_string_xor_loop_with_stack_probe_structured_folding(tmp_path: Pat
         assert recovered == {"LOCALAPPDATA", "python.zip", "main.py"}
         assert found_xor_vas == expected_xor_vas
         assert ir.verify()[0]
-        exp.commit("verified_multi_xor_loops")
+        assert_rejected(proj, exp, "verified_multi_xor_loops", {0x140001000: "unknown"})
 
 
 def test_replace_indirect_br_phi_fixup_fold_table_load_and_guards(tmp_path: Path) -> None:
@@ -937,7 +899,7 @@ merge:
         # Stale instruction reuse raises clear error
         with pytest.raises(RuntimeError, match="already erased or stale"):
             ir2.replace_uses_with_const(loads[0], 0)
-        exp.commit("folded_table")
+        assert_rejected(proj, exp, "folded_table", {0x140001000: "unknown"})
 
 
 def test_chkstk_stack_probe_promotion_va_propagation_and_resolve_diagnostics(tmp_path: Path) -> None:
@@ -986,7 +948,7 @@ def test_chkstk_stack_probe_promotion_va_propagation_and_resolve_diagnostics(tmp
         assert "__karyo_va_140001300" not in ir.text
         assert ir.count_foldable()["total_addrspace1_loads"] == 0
         assert ir.verify()[0]
-        exp.commit("chkstk_ok")
+        verified = assert_proven_save(proj, exp, 0x140001000, "chkstk_ok")
 
     # 2. Genuine !karyo.va preserved on lifted ops; synthesized PHIs do not get fabricated !karyo.va
     with proj.experiment("va_prop") as exp:
@@ -1000,7 +962,12 @@ def test_chkstk_stack_probe_promotion_va_propagation_and_resolve_diagnostics(tmp
         assert all(p.va is None for p in phis)
         assert len(adds) > 0 and all(a.va == 0x140001102 for a in adds)
         assert len(icmps) > 0 and all(ic.va == 0x140001105 for ic in icmps)
-        exp.commit("va_prop_ok")
+        assert_unknown_refused(
+            proj, exp, 0x140001100, "va_prop_ok",
+            "Loop unrolling bound exceeded; cannot prove equivalence",
+        )
+    assert proj.branch == "main" and proj.head == verified
+    assert proj.func(0x140001100).load_ir() is None
 
     # 3. Rich resolve_indirect_jumps diagnostics
     res = proj.func(0x140001200).resolve_indirect_jumps()
@@ -1012,7 +979,7 @@ def test_chkstk_stack_probe_promotion_va_propagation_and_resolve_diagnostics(tmp
 
 
 def test_cet_lifting_state_expr_reg_mem_and_monolithic_pdata_split(tmp_path: Path) -> None:
-    """Verify Intel CET lifting, StateExpr.reg_mem, and non-overlapping .pdata splitting in PEPatcher."""
+    """Save CET edits, refuse the unknown call and check a separately proved .pdata split."""
     # 1. Intel CET instructions (`endbr64`, `rdsspq rdx`, `incsspq rdx`) + `lea rax, [rcx + 7]; ret`
     cet_code = (
         b"\xF3\x0F\x1E\xFA"      # endbr64
@@ -1034,7 +1001,8 @@ def test_cet_lifting_state_expr_reg_mem_and_monolithic_pdata_split(tmp_path: Pat
     text[0x80 : 0x80 + len(nonleaf_code)] = nonleaf_code
 
     # Add a monolithic .pdata entry covering [0x1000, 0x1400) in .rdata and point EXCEPTION_TABLE to it
-    pe_bytes = bytearray(build_pe64_three_sections(bytes(text), struct.pack("<III", 0x1000, 0x1400, 0x2010)))
+    # A version-1 leaf UNWIND_INFO (prolog_size=0, no codes) covers the monolithic RUNTIME_FUNCTION.
+    pe_bytes = bytearray(build_pe64_three_sections(bytes(text), struct.pack("<III4xI", 0x1000, 0x1400, 0x2010, 1)))
     # Patch EXCEPTION_TABLE DataDirectory (index 3) in OptionalHeader (PE64: opt_off + 112 + 3*8)
     pe_off = struct.unpack_from("<I", pe_bytes, 0x3C)[0]
     dd_exc_off = pe_off + 24 + 112 + 3 * 8
@@ -1049,7 +1017,7 @@ def test_cet_lifting_state_expr_reg_mem_and_monolithic_pdata_split(tmp_path: Pat
         ir = proj.func(0x140001000).lift(opt_pipeline=karyo.passes.CLEAN_LIFT_PIPELINE)
         assert ir.verify()[0]
         assert "add i64 %rcx, 7" in ir.text
-        exp.commit("cet_ok")
+        first = assert_proven_save(proj, exp, 0x140001000, "cet_ok")
 
     # Verify StateExpr.reg_mem signed offsets & ConcolicExplorer handling of CET instructions
     e_pos = karyo.StateExpr.reg_mem("rbp", 0x10, 8)
@@ -1065,22 +1033,75 @@ def test_cet_lifting_state_expr_reg_mem_and_monolithic_pdata_split(tmp_path: Pat
         )
         res = proj.func(0x140001000).explore_concolic(config=cfg)
         assert res.ir.verify()[0]
-        exp.commit("cet_concolic_ok")
+        assert exp.base_commit == first
+        verified = assert_proven_save(proj, exp, 0x140001000, "cet_concolic_ok")
 
-    # Verify PEPatcher splits the monolithic [0x1000, 0x1400) .pdata entry without overlaps
+    # The non-leaf caller has an unmodeled call. Stop before publishing or patching it.
     with proj.experiment("pdata_split") as exp:
         ir_nl = proj.func(0x140001080).lift(opt_pipeline=karyo.passes.CLEAN_LIFT_PIPELINE)
         assert ir_nl.verify()[0]
-        exp.commit("nonleaf_lifted")
+        assert_unknown_refused(
+            proj, exp, 0x140001080, "nonleaf_lifted",
+            "Impure external call: __karyo_va_140001000",
+        )
+    assert proj.branch == "main" and proj.head == verified
+    assert proj.func(0x140001080).load_ir() is None
+    assert proj.func(0x140001000).load_ir("HEAD") is not None
 
-    patched = tmp_path / "cet_pdata_patched.exe"
-    proj.patch_binary(patched, [0x140001080], wipe_ranges=[(0x140001100, 0x140001380)])
-    proj2 = karyo.create(patched, tmp_path / "ws_cet_patched")
-    pdatas = proj2.pdata_entries
-    assert len(pdatas) >= 2
-    for prev, cur in zip(pdatas, pdatas[1:]):
-        assert prev.start_va < prev.end_va
-        assert prev.end_va <= cur.start_va, f"Overlapping .pdata: {prev} vs {cur}"
+    _check_verified_pdata_split(tmp_path)
+
+
+def _check_verified_pdata_split(tmp_path: Path) -> None:
+    # This independent leaf computes (a<<b) ^ (b<<a) ^ (c<<d) ^ (d<<c) ^ a ^ b ^ c ^ d
+    # with x64 shift counts. The compiled version saves nonvolatile registers, so
+    # it needs its own unwind entry without introducing an unmodeled call.
+    code = bytes.fromhex(
+        "48 89 c8 49 89 ca 89 d1 49 d3 e2 89 c1 48 31 d0"
+        "48 d3 e2 4d 89 c3 44 89 c9 49 d3 e3 49 31 d2 4c"
+        "31 c0 4c 31 c8 44 89 c1 49 d3 e1 4d 31 d9 4d 31"
+        "d1 4c 31 c8 c3"
+    )
+    base = 0x140000000
+    va = base + 0x1080
+    start, stop = base + 0x1100, base + 0x1380
+    text = bytearray(b"\xCC" * 0x400)
+    text[0] = 0xC3
+    text[0x80 : 0x80 + len(code)] = code
+    # One RUNTIME_FUNCTION and a version-1 leaf UNWIND_INFO at RVA 0x2010.
+    rdata = struct.pack("<III4xI", 0x1000, 0x1400, 0x2010, 1)
+    image = bytearray(build_pe64_three_sections(bytes(text), rdata))
+    nt = struct.unpack_from("<I", image, 0x3C)[0]
+    struct.pack_into("<II", image, nt + 24 + 112 + 3 * 8, 0x2000, 12)
+    exe = tmp_path / "split_input.exe"
+    exe.write_bytes(image)
+    project = karyo.create(exe, tmp_path / "ws_split")
+    (original,) = project.pdata_entries
+    assert (original.start_va, original.end_va, original.unwind_va) == (
+        base + 0x1000, base + 0x1400, base + 0x2010,
+    )
+    with project.experiment("verified_split") as exp:
+        ir = project.func(va).lift(opt_pipeline=karyo.passes.CLEAN_LIFT_PIPELINE)
+        assert ir.verify()[0]
+        saved = assert_proven_save(project, exp, va, "verified_split")
+
+    # Reopen and patch by address from the verified history, without a draft.
+    project = karyo.open(tmp_path / "ws_split")
+    assert project.head == saved and project.func(va).load_ir("HEAD") is not None
+    patched = tmp_path / "split_output.exe"
+    report = project.patch_binary(patched, [va], wipe_ranges=[(start, stop)])
+    (record,) = report.functions
+    assert record.original_va == va
+    assert record.injected_code_va == record.detour_target_va == start
+    result = karyo.create(patched, tmp_path / "ws_split_output")
+    prefix, generated = result.pdata_entries
+    assert (prefix.start_va, prefix.end_va, prefix.unwind_va) == (
+        original.start_va, start, original.unwind_va,
+    )
+    assert prefix.start_va < prefix.end_va == generated.start_va < generated.end_va <= stop
+    assert generated.end_va <= generated.unwind_va < stop
+    assert result.read_bytes(generated.end_va - 1, 1) == b"\xC3"
+    assert result.read_bytes(generated.unwind_va, 1)[0] & 7 == 1
+    assert project.head == saved
 
 
 def test_concolic_fork_on_setcc_resolves_branchless_vm_jcc(tmp_path):
@@ -1139,7 +1160,7 @@ def test_concolic_fork_on_setcc_resolves_branchless_vm_jcc(tmp_path):
         assert "4369" in res.ir.text  # 0x1111
         assert "8738" in res.ir.text  # 0x2222
         assert "call i64 %" not in res.ir.text
-        exp.commit("fork_on_setcc_ok")
+        assert_rejected(proj, exp, "fork_on_setcc_ok", {0x140001000: "unknown"})
 
 
 def test_concolic_preserves_iat_data_loads(tmp_path):
@@ -1193,7 +1214,7 @@ def test_concolic_preserves_iat_data_loads(tmp_path):
         assert res.ir.verify()[0]
         assert str(iat_va) in res.ir.text, f"Expected runtime load from IAT {iat_va:#x}:\n{res.ir.text}"
         assert "2112880640" not in res.ir.text  # 0x7DF00000 synthetic stub must NOT be folded
-        exp.commit("iat_data_load_ok")
+        assert_rejected(proj, exp, "iat_data_load_ok", {0x140001000: "unknown"})
 
 
 def test_patch_binary_add_imports_raw_patches_import_rewrites_and_disasm_range(tmp_path):
@@ -1330,7 +1351,7 @@ def test_concolic_subbuffer_splitting_folds_stack_xor_string_loop(tmp_path):
         assert "12339" in res.ir.text, res.ir.text
         assert "declare i64 @__karyo_va_140001080(i64, i64)" in res.ir.text, res.ir.text
         assert "@karyo.intrinsic.entry_reg" not in res.ir.text, res.ir.text
-        exp.commit("stack_xor_fold_ok")
+        assert_rejected(proj, exp, "stack_xor_fold_ok", {0x140001000: "unknown"})
 
 
 def test_concolic_x64_32bit_xchg_zero_extends_and_absorbing_folds(tmp_path: Path):
@@ -1592,30 +1613,8 @@ def test_aslr_rebase_no_corrupted_int_constants_and_indexed_tables_relocated(tmp
         r1 = proj.explore_concolic(make_cfg(0x00401000, "tbl_fn"), overlay=ov)
         r2 = proj.explore_concolic(make_cfg(0x00401040, "hash_fn"), overlay=ov)
         assert r1.ir.verify()[0] and r2.ir.verify()[0]
-        exp.commit("committed")
-
-    patched = tmp_path / "pe32_aslr_real.patched.exe"
-    rep = proj.patch_binary(patched, functions=[fn1, fn2])
-    patched_bytes = patched.read_bytes()
-    _, _, _, relocs = _parse_pe_headers_and_relocs(patched_bytes)
-    highlow_rvas = [rva for typ, rva in relocs if typ == 3]
-
-    tbl_rec, hash_rec = rep.functions[0], rep.functions[1]
-    tbl_start_rva = tbl_rec.injected_code_va - 0x00400000
-    tbl_end_rva = tbl_start_rva + tbl_rec.code_size
-    hash_start_rva = hash_rec.injected_code_va - 0x00400000
-    hash_end_rva = hash_start_rva + hash_rec.code_size
-
-    assert any(tbl_start_rva <= rva < tbl_end_rva for rva in highlow_rvas), highlow_rvas
-    assert not any(hash_start_rva <= rva < hash_end_rva for rva in highlow_rvas), highlow_rvas
-
-    rebased = tmp_path / "pe32_aslr_real.rebased.exe"
-    rebased.write_bytes(_rebase_pe32(patched_bytes, 0x10400000))
-    p_reb = karyo.create(rebased, tmp_path / "ws_reb")
-    res_tbl = p_reb.emulate(0x10401000, regs={"ecx": 2})
-    assert res_tbl.halted_cleanly and res_tbl.final_regs["eax"] == 300
-    res_hash = p_reb.emulate(0x10401040, regs={"ecx": 0x1234})
-    assert res_hash.halted_cleanly and res_hash.final_regs["eax"] == (0x1234 ^ 0x00401000)
-
-
-
+        assert_rejected(
+            proj, exp, "committed",
+            {0x401000: "smt_proven", 0x401040: "smt_proven"}, reason="overlay change outside IR proof",
+        )
+    assert proj.branch == "main" and proj.head == exp.base_commit

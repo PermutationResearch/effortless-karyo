@@ -27,6 +27,7 @@ from .trace import (
 )
 from .types import (
     CallEffect,
+    CFG,
     ConcolicConfig,
     ConcolicResult,
     ConcolicSession,
@@ -107,6 +108,11 @@ class Project:
         """Read `size` bytes at `va` from the project overlay (or `overlay`), raising KeyError if unmapped."""
         ov = overlay if overlay is not None else self.overlay
         return ov.read_bytes(va, size, const_only=const_only)
+
+    def seh_info(self, va: Union[int, "Function"], *, overlay: Optional[OverlayMap] = None) -> Any:
+        """Read Win64 unwind, C scope-table, and MSVC C++ FuncInfo metadata for the function containing `va`."""
+        from .seh import read_function_info
+        return read_function_info(self, self._resolve_va(va), overlay=overlay)
 
     @property
     def functions(self) -> List[Function]:
@@ -258,6 +264,70 @@ class Project:
         ov_handle = overlay._handle if overlay is not None else None
         return self._handle.show_disassembly(va, max_insns, mode == "cfg", bool(show_bytes), ov_handle)
 
+    def build_trace_cfg(
+        self,
+        executed_pcs: Any,
+        *,
+        overlay: Optional[OverlayMap] = None,
+        extra_edges: Optional[Dict[int, List[int]]] = None,
+        max_blocks: int = 4096,
+    ) -> CFG:
+        """Recover a basic-block CFG from a concrete execution trace.
+
+        Accepts an ``EmulationResult`` or a sequence of executed PCs. The trace supplies
+        block leaders and observed edges; no static exploration beyond the trace is done.
+        """
+        if hasattr(executed_pcs, "executed_pcs"):
+            pcs = list(executed_pcs.executed_pcs)
+            if extra_edges is None:
+                observed = getattr(executed_pcs, "observed_indirect_edges", None)
+                if observed:
+                    extra_edges = {int(k): [int(v) for v in vs] for k, vs in observed.items()}
+        else:
+            pcs = [int(pc) for pc in executed_pcs]
+        ov_handle = overlay._handle if overlay is not None else None
+        return self._handle.build_trace_cfg(pcs, ov_handle, extra_edges, int(max_blocks))
+
+    def lift_trace(
+        self,
+        va_or_fn: Union[int, "Function"],
+        executed_pcs: Any,
+        *,
+        overlay: Optional[OverlayMap] = None,
+        opt_pipeline: Union[str, Iterable[Any]] = "mem2reg,instcombine,dce",
+        eliminate_dead_flags: bool = True,
+        promote_registers: bool = True,
+        fold_overlay: bool = True,
+        raw_state_abi: bool = False,
+        extra_edges: Optional[Dict[int, List[int]]] = None,
+        max_blocks: int = 4096,
+    ) -> LiftedIR:
+        """Lift only the blocks and edges observed in a concrete execution trace to LLVM IR."""
+        from .passes import format_pipeline
+        if hasattr(executed_pcs, "executed_pcs"):
+            pcs = list(executed_pcs.executed_pcs)
+            if extra_edges is None:
+                observed = getattr(executed_pcs, "observed_indirect_edges", None)
+                if observed:
+                    extra_edges = {int(k): [int(v) for v in vs] for k, vs in observed.items()}
+        else:
+            pcs = [int(pc) for pc in executed_pcs]
+        va = self._resolve_va(va_or_fn)
+        ov_handle = overlay._handle if overlay is not None else None
+        mod_handle = self._handle.lift_trace_function(
+            va,
+            pcs,
+            ov_handle,
+            eliminate_dead_flags,
+            promote_registers,
+            fold_overlay,
+            raw_state_abi,
+            format_pipeline(opt_pipeline),
+            extra_edges,
+            int(max_blocks),
+        )
+        return LiftedIR(mod_handle, project=self, va=va)
+
     def find_bytes(
         self,
         pattern: bytes,
@@ -330,6 +400,7 @@ class Project:
         capture_read_regs: bool = False,
         fast_forward: bool = False,
         break_on_pc_hits: Optional[Sequence[Any]] = None,
+        dispatch_exceptions: bool = True,
     ) -> EmulationResult:
         va = self._resolve_va(va_or_fn)
         ov_handle = overlay._handle if overlay is not None else None
@@ -360,6 +431,7 @@ class Project:
             bool(capture_read_regs),
             bool(fast_forward),
             list(break_on_pc_hits) if break_on_pc_hits is not None else None,
+            bool(dispatch_exceptions),
         )
 
     def capture_trace_snapshot(
@@ -682,6 +754,7 @@ class Project:
         add_imports: Optional[Dict[str, Sequence[str]]] = None,
         raw_patches: Optional[Sequence[tuple[int, bytes]]] = None,
         import_rewrites: Optional[Dict[int, str]] = None,
+        seh: Optional[Dict[int, Any]] = None,
     ) -> PatchReport:
         vas: List[int] = []
         for f in functions:
@@ -706,6 +779,7 @@ class Project:
             {dll: list(fns) for dll, fns in add_imports.items()} if add_imports is not None else None,
             [(int(va), bytes(b)) for va, b in raw_patches] if raw_patches is not None else None,
             {int(va): str(nm) for va, nm in import_rewrites.items()} if import_rewrites is not None else None,
+            seh,
         )
 
     def differential_test(

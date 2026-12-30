@@ -9,6 +9,8 @@ import pytest
 import karyo
 from karyo import LiftedIR, OverlayMap, passes
 
+from promotion_checks import assert_rejected
+
 _WIN64_HEADER = """\
 target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-pc-windows-msvc"
@@ -169,7 +171,7 @@ entry:
         assert kept_rb is False
         assert cloned_for_rb.image_bounds == orig_bounds
 
-        exp.commit("verified clone isolation")
+        assert_rejected(proj, exp, "verified clone isolation", {0x401000: "unknown"})
 
     # 3. optimize_if_smaller rollback on a detached x86 clone preserves x86 arch (32-bit masking + COFF machine)!
     x86_va = 0x00405000

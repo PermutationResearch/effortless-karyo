@@ -41,12 +41,15 @@ Prefer running Karyo inside Docker so LLVM 19, LIEF, Zydis, Unicorn, Bitwuzla, a
 ## 1. Progressive Disclosure Workflow (Save Context Tokens)
 
 Never dump raw disassembly or full LLVM IR for an entire binary. Follow this ladder, unless the user mentioned a specific function target to investigate:
-1. **Initialize / Open Workspace:** `proj = karyo.create("target.exe", "target.karyo")` (or `karyo.open("target.karyo")`). If initial load time is slow (e.g., multi-MB packed/VM binaries such as VMProtect, CodeVirtualizer, or Enigma where upfront static function discovery scans large obfuscated sections), disable function discovery with `karyo.create("target.exe", "target.karyo", discover_functions=False)` — `proj.entry_point`, `proj.pdata_entries`, `proj.add_function(va)`, `proj.emulate(...)`, and `proj.explore_concolic(...)` all work without upfront discovery.
+1. **Initialize / Open Workspace:** `proj = karyo.create("target.exe", "target.karyo")` (or `karyo.open("target.karyo")`). `create()` also accepts the minimal x86-64 ELF first rung (single RWX `PT_LOAD`, no sections/relocations/dynamic linking); this is a corpus seed, not general ELF support. If initial load time is slow (e.g., multi-MB packed/VM binaries such as VMProtect, CodeVirtualizer, or Enigma where upfront static function discovery scans large obfuscated sections), disable function discovery with `karyo.create("target.exe", "target.karyo", discover_functions=False)` — `proj.entry_point`, `proj.pdata_entries`, `proj.add_function(va)`, `proj.emulate(...)`, and `proj.explore_concolic(...)` all work without upfront discovery.
 2. **Triage First:** Call `proj.triage(limit=10)` to rank functions by `obfuscation_score` (cyclomatic complexity, indirect branches, dispatcher fan-in, bitwise/MBA ratio).
 3. **Inspect Structure & Prologues:** Call `proj.show_disassembly(va, mode="linear"|"cfg")` and `proj.find_bytes(b"\xf0\x0f\xb1", section=".text")` to inspect function prologues, `VMENTER` thunks, dispatchers, and VM handlers.
 4. **Inspect Structure Before IR:** Call `fn.cfg().outline()` for compact block/edge JSON before lifting.
 5. **Build Target-Specific Passes & Patches Transactionally:** Wrap speculative custom passes, overlays, and `explore_concolic` iterations inside `with proj.experiment("name") as exp:` so failed hypotheses auto-rollback cleanly while verified passes are committed.
 
+> **Proof gate scope:** equivalence under `proof_config` (arch, binary hash, VA, fuzz rounds, loop bound, overlay hash, toolchain version); x64 unwind validation covers Win64 v1 leaves only, anything else rejects as unsupported, while PE32 has no Win64 unwind table and promotes after source-identity checks. PASS promotes, FAIL/UNKNOWN reject, reopened workspaces re-prove — cached rows rank candidates, they never authorize a patch.
+
+### Common Blockers & Triage Map (Non-Exhaustive)
 ### Common Blockers & Triage Map (Non-Exhaustive)
 
 > *This table is non-exhaustive—always inspect `dev.diagnose_sites(overlay=ov)`, `dev.walk_profile`, and `ir.diagnose_residual_loads(overlay=ov)` first to identify target-specific mechanics.*
@@ -108,6 +111,8 @@ with proj.experiment("fold_rodata_and_o2") as exp:
         exp.rollback()
 ```
 
+Trace acceptance by replay (loop-immune alternative to SMT): `karyo.replay_trace(proj, va, input_case)` emulates one input, lifts its concrete trace, folds any untaken `unexplored` arm so the trace IR compiles, re-emulates the rebuilt function, and checks return/memory equality plus observed CFG edge coverage (`missing_edges`). `karyo.replay_corpus(proj, va, inputs)` merges the CFG of several traces into one IR, lifts once, and replays every input (`CorpusReplayReport`: `edges_total`, `edges_covered`, `missing_edges`, `folded_branches`, per-input `differential`).
+
 ### Branch & Target Evaluation Hierarchy (Avoid Reflexive SMT on Loops)
 
 Do **not** reach for Bitwuzla SMT as a first step when evaluating branches or indirect targets—whole-function SMT blows up on loops (CRC/hash/copy/VM loops) and heap/aliasing state, and is only reliable on narrow local cones. Follow this strict escalation order:
@@ -115,6 +120,8 @@ Do **not** reach for Bitwuzla SMT as a first step when evaluating branches or in
 1. **Concrete emulation & concolic exploration first:** `proj.emulate(...)` and `ConcolicExplorer` never call SMT on conditional branches (`indirect.use_smt=False` by default) and resolve concrete/two-valued/finite-domain targets without SMT overhead.
 2. **Non-SMT IR cleanup & graph inspection second:** Prefer `passes.DEOBF_STANDARD_PIPELINE`, `passes.MBASimplify`, `passes.BranchCondProp`, `passes.FiniteSetProp`, `passes.FlagCompareFold`, `passes.OverlayFold`, and `ir.graph()` before invoking any solver.
 3. **SMT last, on localized cones or final proofs:** Use `passes.SmtOpaquePred` (Cone-of-Influence sliced), `passes.SmtIndirectBr` / `ir.enumerate_indirect_targets(timeout_ms=...)` (Tier 1 static `FiniteDomain` $\rightarrow$ Tier 2 loop-immune Cone-of-Influence slice + guarded constant-overlay jump tables $\rightarrow$ Tier 3 bounded whole-function fallback), or `exp.verify_equiv(fn)` only after fast passes have simplified the IR.
+
+**Exploitation tooling — symbolic input witnesses:** Ask Bitwuzla for concrete inputs rather than whole-function proofs: `karyo.smt.solve_branch(ir, block, take_true=True)` returns a `Witness` (`status` = `"sat"`/`"unsat"`/`"unknown"`, `values` keyed by argument or register name) for taking a conditional branch, `karyo.smt.solve_reach(ir, block)` for reaching a block, and `karyo.smt.solve_return(ir, value)` for returning a chosen value. Feed `witness.values` (e.g. `{"rcx": 42}`) straight into `proj.emulate(va, regs=...)` to confirm the branch. Solver results are fail-closed on unsupported IR, loop-bound truncation, reachable UB, unresolved indirect jumps, or timeout (`status="unknown"`); confirm every witness by emulation before relying on it.
 
 ```python
 # 1. Baseline lift committed to main
@@ -423,6 +430,8 @@ with proj.experiment("concolic_devirt") as exp:
 # 4. Verify via relocated-PE emulation (checks `rax`/`eax`, `rsp`/`esp`, callee-saved regs/DF, auto-marshaled buffer payloads, `compare_regs`, and `compare_mem`; works on both PE-backed and `from_raw_code` projects)
 emu_eq = fn.verify_by_emulation(inputs=[karyo.InputCase(args=[b"hello\x00"], compare_regs=["edx"])], overlay=ov, max_insns=250000)
 assert emu_eq.passed, emu_eq.to_dict()
+# Replay acceptance for loops (where SMT returns unknown): require exercised instruction coverage
+assert emu_eq.fully_covered, (emu_eq.instructions_covered, emu_eq.instructions_total)
 
 proj.patch_binary("sample_devirt.exe", [fn], wipe_ranges=[(vm_lo, vm_hi - vm_lo)])
 ```
@@ -460,6 +469,27 @@ with proj.experiment("custom_abi_fn") as exp:
     fn_custom.lift(raw_state_abi=True, opt_pipeline=passes.DEOBF_STANDARD_PIPELINE)
     exp.commit("Lifted with raw GPR state ABI")
 proj.patch_binary("sample_deobf.exe", functions=[fn_custom], use_raw_state_shim=True)
+```
+
+### Win64 Exception Metadata (`__try` / `__except` / `__finally`)
+
+```python
+# Read existing Win64 unwind + C scope tables (or MSVC C++ FuncInfo / LSDA call sites):
+info = proj.seh_info(fn.va)                 # info.kind == "c_specific" | "cxx" | None
+print(info.steps_at(pc))                    # finally/except/catch/destructor steps covering pc
+
+# Emit C scope-table handler metadata for a rebuilt function (offsets relative to rebuilt entry;
+# target/filter/finally VAs are absolute output-image VAs, e.g. preserved funclets in original .text):
+spec = karyo.SehSpec(handler_va=handler_va, scopes=[
+    karyo.SehScope.except_(0, 0x20, target_va=except_va, filter_va=filter_va),  # filter_va=None => catch-all
+    karyo.SehScope.finally_(0, 0x10, finally_va=finally_va),
+])
+proj.patch_binary("patched.exe", functions=[fn], seh={fn.va: spec})
+
+# Emulation dispatches x64 faults through `.pdata`/C scope tables by default (`exceptions` records
+# code/fault_pc/handler_va/filter_result/action); opt out with `emulate(..., dispatch_exceptions=False)`.
+emu = proj.emulate(fn.va, regs={"rcx": 0x1234})
+print(emu.exceptions)  # e.g. [{'code': 0xC0000005, 'action': 'handled', 'handler_va': ...}]
 ```
 
 ## 3. Built-in LLVM & Karyo Passes (`karyo.passes`)

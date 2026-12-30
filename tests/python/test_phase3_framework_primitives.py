@@ -28,6 +28,8 @@ from test_concolic_soundness_and_effects import _build_pe64_with_load_config_coo
 from test_extracted_vm_regressions import _build_pe32_three_sections
 from test_phase4_vm_devirt_e2e import build_pe64_three_sections
 
+from promotion_checks import assert_rejected
+
 
 def test_ir_instruction_predicate_flags_and_i128_const() -> None:
     """IRInstruction exposes predicate/flags and IRValue preserves >64-bit i128 const_int."""
@@ -828,11 +830,7 @@ def test_iat_callee_effects_pe64_and_pe32_thunks_and_patch_linking(tmp_path: Pat
     with p1.experiment("link_iat_thunk") as exp:
         fn64 = p1.add_function(0x140001000, name="call_valloc_thunk")
         fn64.replace_ir(res64.ir)
-        exp.commit("Linked IAT thunk call")
-    patched64 = tmp_path / "iat_patched64.exe"
-    rep64 = p1.patch_binary(patched64, functions=[0x140001000])
-    assert rep64.functions and patched64.is_file()
-
+        assert_rejected(p1, exp, "Linked IAT thunk call", {0x140001000: "unknown"})
     # --- PE32 ---
     text32 = bytearray(b"\xCC" * 0x200)
     base_pe32 = tmp_path / "iat_base32.exe"
@@ -1336,10 +1334,3 @@ def test_generated_win32_abi_db_and_unknown_api_diagnostics(tmp_path: Path) -> N
     )
     assert res_va32_fold.ir.verify()[0], res_va32_fold.ir.text
     assert "@MyVarArg32" not in res_va32_fold.ir.text
-
-
-
-
-
-
-

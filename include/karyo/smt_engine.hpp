@@ -54,6 +54,13 @@ struct EquivResult {
   std::string reason;
 };
 
+struct WitnessResult {
+  bool satisfiable = false;
+  std::string status = "unknown";  // "sat" | "unsat" | "unknown"
+  std::map<std::string, uint64_t> values;
+  std::string reason;
+};
+
 struct IndirectTargetSet {
   VA insn_va = 0;
   std::string block_name;
@@ -94,6 +101,21 @@ class SmtEngine {
   /// Proves or refutes semantic equivalence between two lifted LLVM modules
   /// using fast concrete random/edge-case fuzzing followed by exact Bitwuzla bitvector solving.
   static EquivResult verify_equiv(const LiftedModule& mod_a, const LiftedModule& mod_b, const EquivOptions& opts = {});
+
+  /// Solves for concrete symbolic inputs that reach the conditional branch in `block_name` and
+  /// take it toward `take_true`. Status is "sat", "unsat", or "unknown" (unsupported/timeout).
+  static WitnessResult solve_branch(const LiftedModule& mod, const std::string& block_name, bool take_true,
+                                    const OverlayMap* overlay = nullptr, uint32_t timeout_ms = 1000,
+                                    uint32_t max_loop_iters = 4);
+
+  /// Solves for concrete symbolic inputs that reach `block_name`.
+  static WitnessResult solve_reach(const LiftedModule& mod, const std::string& block_name,
+                                   const OverlayMap* overlay = nullptr, uint32_t timeout_ms = 1000,
+                                   uint32_t max_loop_iters = 4);
+
+  /// Solves for concrete symbolic inputs for which the function returns `value`.
+  static WitnessResult solve_return(const LiftedModule& mod, uint64_t value, const OverlayMap* overlay = nullptr,
+                                    uint32_t timeout_ms = 1000, uint32_t max_loop_iters = 4);
 
   /// Queries Bitwuzla on every conditional branch in `mod` under exact path reachability constraints
   /// and returns provably constant branches (AlwaysTrue / AlwaysFalse) without mutating IR.

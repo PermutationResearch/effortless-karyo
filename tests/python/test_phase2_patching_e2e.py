@@ -220,6 +220,8 @@ def test_cff_mba_stack_deobfuscate_patch_and_unicorn_equiv(tmp_path: Path) -> No
         assert "switch" not in ir.text
         assert "xor" not in ir.text
         assert ir.metrics.load_count == 0
+        staged_proof = exp.prove_staged(fn)
+        assert staged_proof.status == "smt_proven" and staged_proof.equivalent, staged_proof.to_dict()
         exp.commit("Unflattened CFF, simplified MBA, promoted stack, folded .rdata")
 
     rep = proj.patch_binary(patched_exe, functions=[fn])
@@ -313,6 +315,8 @@ def test_nonstandard_abi_raw_state_shim_execution(tmp_path: Path) -> None:
         ok, err = ir.verify()
         assert ok, err
         assert "xor" not in ir.text
+        staged_proof = exp.prove_staged(fn)
+        assert staged_proof.status == "smt_proven" and staged_proof.equivalent, staged_proof.to_dict()
         exp.commit("Deobfuscated custom-ABI function")
 
     rep = proj.patch_binary(patched_exe, functions=[fn], use_raw_state_shim=True)

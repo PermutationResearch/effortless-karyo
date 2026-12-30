@@ -9,6 +9,8 @@ import karyo
 from karyo import InputCase, passes
 from test_phase4_vm_devirt_e2e import build_pe64_three_sections
 
+from promotion_checks import assert_rejected
+
 
 def test_cobra_standalone_expression_api() -> None:
     # 1. Direct Python API on Remus Stealer's 16-bit mixed-product MBA
@@ -160,7 +162,10 @@ def test_remus_style_mixed_product_mba_wstring_decryptor_deobf_and_verify(
         assert eq.passed, eq.to_dict()
         # Deobfuscated loop executes significantly fewer x86 instructions per character!
         assert eq.total_insns_b < eq.total_insns_a
-        exp.commit("Simplified mixed-product MBA via CoBRA and verified output buffer")
+        assert_rejected(
+            proj, exp, "Simplified mixed-product MBA via CoBRA and verified output buffer",
+            {0x140001000: "unknown"},
+        )
 
     # Sanity-check actual decrypted string equals `"\\BaseNamedObjects\\\x00"`!
     emu = fn.emulate(
@@ -185,4 +190,3 @@ def test_remus_style_mixed_product_mba_wstring_decryptor_deobf_and_verify(
         assert roots >= 1
         assert work_ir.metrics.insn_count < before_insns
         api_fn.replace_ir(work_ir)
-        exp.commit("CoBRA simplified via direct API")

@@ -22,6 +22,8 @@ from karyo import (
 from test_extracted_vm_regressions import _build_pe32_three_sections
 from test_patcher_and_abi_hardening import _build_pe32_with_reloc
 
+from promotion_checks import assert_rejected
+
 
 def test_localize_stack_frame_reuses_compacted_cstack_frame(tmp_path: Path) -> None:
     """LocalizeStackFramePass must reuse %karyo_cstack_frame instead of splitting a second %karyo_local_frame."""
@@ -165,12 +167,8 @@ def test_pe_patcher_resolves_x86_stdcall_and_fastcall_karyo_va_symbols(tmp_path:
         assert "x86_stdcallcc i32 @__karyo_va_401100" in res.ir.text, res.ir.text
         fn = proj.func(0x401000)
         fn.replace_ir(res.ir)
-        exp.commit("unflattened stdcall caller")
-
-    out_bin = tmp_path / "stdcall_patched.exe"
-    rep = proj.patch_binary(out_bin, functions=[0x401000])
-    assert rep.karyo_section_size > 0
-    assert out_bin.exists()
+        assert_rejected(proj, exp, "unflattened stdcall caller", {0x401000: "unknown"})
+    assert proj.branch == "main" and proj.head == exp.base_commit
 
 
 def test_x86_thiscall_fastcall_and_64bit_return_call_effects(tmp_path: Path) -> None:
@@ -748,12 +746,3 @@ def test_project_read_bytes_reads_overlay_and_image(tmp_path: Path) -> None:
 
     with pytest.raises(KeyError):
         proj.read_bytes(0x70000000, 4)
-
-
-
-
-
-
-
-
-

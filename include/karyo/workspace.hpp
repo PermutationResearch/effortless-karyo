@@ -10,6 +10,8 @@
 
 namespace karyo {
 
+struct EquivResult;
+
 /// Persistent local workspace (`target.karyo/`) backed by SQLite3 + zstd content-addressed store.
 /// Supports Git-style transactional experiments (checkpoint, commit, rollback, branch, diff).
 class Workspace {
@@ -52,8 +54,12 @@ class Workspace {
   /// Returns the new experiment branch name.
   std::string begin_experiment(const std::string& name);
 
-  /// Commits staged function states (IR, overlays, metrics) to the current branch,
-  /// optionally fast-forwarding parent branch if inside an experiment.
+  /// Check the stored candidate against HEAD, with no caller-supplied IR or overlay.
+  /// Only a positive result for these exact bytes permits promotion in this experiment.
+  EquivResult prove_staged(VA va, uint32_t max_loop_iters = 4);
+
+  /// Accept an original lift once per address. All replacements require proof.
+  /// A refusal leaves the experiment staged for inspection or rollback.
   std::string commit_experiment(const std::string& message, const std::string& metrics_json = "{}");
 
   /// Aborts/rolls back the active experiment back to its base branch & commit.
@@ -72,7 +78,24 @@ class Workspace {
 
   ExperimentDiff diff_function(VA va, const std::string& from_ref, const std::string& to_ref = "") const;
 
+  /// Persist gate-owned patch footprint for each patched VA on the checked-out commit.
+  /// `section_bytes` is the total emitted `.karyo` section size and `patch_sites` is
+  /// `function_code_sizes.size()`.
+  void record_patch_metrics(const std::vector<std::pair<VA, uint32_t>>& function_code_sizes,
+                            uint32_t section_bytes);
+
  private:
+  friend class Project;
+  enum class Decision { Original, Proven, Unknown, Counterexample };
+  std::string begin_proof(VA va);
+  EquivResult check_staged(VA va, uint32_t max_loop_iters, const std::string& parent,
+                           const std::vector<uint8_t>& reference, const std::vector<uint8_t>& candidate,
+                           bool first_edit);
+  void record_decision(VA va, const std::string& parent, const std::vector<uint8_t>& baseline,
+                       const std::vector<uint8_t>& candidate, Decision decision, uint64_t proof_ms = 0,
+                       const std::string& proof_config = "");
+  std::string make_proof_config(VA va, uint32_t max_loop_iters) const;
+
   Workspace() = default;
   struct Impl;
   std::unique_ptr<Impl> impl_;

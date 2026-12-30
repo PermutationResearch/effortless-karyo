@@ -1,5 +1,7 @@
 #include <karyo/workspace.hpp>
 
+#include "win64_unwind.hpp"
+
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Support/SHA256.h>
@@ -8,9 +10,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #ifdef _WIN32
@@ -65,6 +69,24 @@ void rollback_quietly(sqlite3* db) noexcept {
   }
 }
 
+void reject_reserved_metrics(const std::string& metrics_json) {
+  static const char* const kReserved[] = {"proof_ms", "proof_config", "patch_bytes", "section_bytes",
+                                          "patch_sites"};
+  for (const char* key : kReserved) {
+    const std::string needle = std::string("\"") + key + "\"";
+    size_t pos = 0;
+    while ((pos = metrics_json.find(needle, pos)) != std::string::npos) {
+      size_t after = pos + needle.size();
+      while (after < metrics_json.size() && std::isspace(static_cast<unsigned char>(metrics_json[after]))) ++after;
+      if (after < metrics_json.size() && metrics_json[after] == ':') {
+        throw std::runtime_error(std::string("commit_experiment: reserved metrics key '") + key +
+                                 "' is gate-owned");
+      }
+      pos = after;
+    }
+  }
+}
+
 uint64_t current_pid() noexcept {
 #ifdef _WIN32
   return static_cast<uint64_t>(_getpid());
@@ -90,6 +112,52 @@ struct StmtGuard {
 struct Workspace::Impl {
   sqlite3* db = nullptr;
   std::filesystem::path objects_dir;
+
+  struct Proof {
+    std::string parent;
+    std::string baseline;
+    std::string candidate;
+    Decision decision;
+    uint64_t proof_ms = 0;
+    std::string proof_config;
+  };
+  std::map<VA, Proof> proofs;
+
+  // Called inside the same write transaction as the branch updates.
+  std::vector<VA> require_proofs(const std::string& parent) const {
+    if (parent.empty() || get_meta("active_exp_base_commit") != parent)
+      throw std::runtime_error("Promotion requires an active experiment at HEAD");
+
+    StmtGuard rows;
+    prepare_sql(db, "SELECT w.va, w.ir_blob_hash, b.ir_blob_hash, w.overlay_blob_hash, b.overlay_blob_hash "
+                    "FROM working_states w LEFT JOIN function_states b ON b.va = w.va AND b.commit_id = ?",
+                &rows.stmt);
+    sqlite3_bind_text(rows.stmt, 1, parent.c_str(), -1, SQLITE_TRANSIENT);
+    std::vector<VA> staged;
+    int rc;
+    while ((rc = sqlite3_step(rows.stmt)) == SQLITE_ROW) {
+      const auto va = static_cast<VA>(sqlite3_column_int64(rows.stmt, 0));
+      staged.push_back(va);
+      const std::string prefix = "Promotion refused for VA " + std::to_string(va) + ": ";
+      const auto baseline = col_text(rows.stmt, 2);
+      const auto it = proofs.find(va);
+      if (baseline.empty() && it == proofs.end())
+        throw std::runtime_error(prefix + "missing trusted baseline");
+      if (col_text(rows.stmt, 3) != col_text(rows.stmt, 4))
+        throw std::runtime_error(prefix + "overlay change outside IR proof");
+      if (it == proofs.end()) throw std::runtime_error(prefix + "missing proof");
+      const auto& proof = it->second;
+      if (proof.parent != parent || proof.baseline != baseline || proof.candidate != col_text(rows.stmt, 1))
+        throw std::runtime_error(prefix + "stale proof");
+      if (baseline.empty() && proof.decision == Decision::Original) continue;
+      if (proof.decision != Decision::Proven)
+        throw std::runtime_error(prefix + (proof.decision == Decision::Counterexample ? "counterexample_found"
+                                                                                     : "unknown"));
+    }
+    if (rc != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db));
+    if (staged.empty()) throw std::runtime_error("Promotion requires staged IR");
+    return staged;
+  }
 
   ~Impl() {
     if (db) sqlite3_close(db);
@@ -195,6 +263,17 @@ CREATE TABLE IF NOT EXISTS working_states (
   intrinsics INTEGER NOT NULL,
   indirect_brs INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS patch_records (
+  commit_id TEXT NOT NULL,
+  va INTEGER NOT NULL,
+  proof_ms INTEGER NOT NULL DEFAULT 0,
+  proof_config TEXT NOT NULL DEFAULT '',
+  patch_bytes INTEGER,
+  section_bytes INTEGER,
+  patch_sites INTEGER,
+  PRIMARY KEY (commit_id, va)
+);
 )SQL";
 
 std::unique_ptr<Workspace> Workspace::create(const std::string& workspace_dir, const std::string& binary_path,
@@ -214,6 +293,19 @@ std::unique_ptr<Workspace> Workspace::create(const std::string& workspace_dir, c
   sqlite3_busy_timeout(ws->impl_->db, 5000);
   exec_sql(ws->impl_->db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
   exec_sql(ws->impl_->db, kSchemaSQL);
+
+  // Empty workspaces can be reused. Once code exists, its source identity is fixed.
+  if (!ws->head_commit().empty() &&
+      (ws->binary_sha256() != sha256 || ws->arch() != arch || ws->image_base() != image_base ||
+       ws->entry_point() != entry_point || ws->binary_path() != binary_path)) {
+    StmtGuard state;
+    prepare_sql(ws->impl_->db, "SELECT 1 FROM function_states UNION ALL SELECT 1 FROM working_states LIMIT 1",
+                &state.stmt);
+    const int rc = sqlite3_step(state.stmt);
+    if (rc == SQLITE_ROW || !ws->impl_->get_meta("active_exp_base_commit").empty())
+      throw std::runtime_error("Workspace already belongs to a different input");
+    if (rc != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(ws->impl_->db));
+  }
 
   ws->impl_->set_meta("binary_path", binary_path);
   ws->impl_->set_meta("arch", arch_name(arch));
@@ -275,6 +367,7 @@ std::unique_ptr<Workspace> Workspace::open(const std::string& workspace_dir) {
   }
   sqlite3_busy_timeout(ws->impl_->db, 5000);
   exec_sql(ws->impl_->db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+  exec_sql(ws->impl_->db, kSchemaSQL);
   return ws;
 }
 
@@ -504,17 +597,88 @@ std::string Workspace::begin_experiment(const std::string& name) {
     rollback_quietly(impl_->db);
     throw;
   }
+  impl_->proofs.clear();
   return exp_branch;
 }
 
-std::string Workspace::commit_experiment(const std::string& message, const std::string& metrics_json) {
-  std::string parent_id = head_commit();
-  std::string branch = current_branch();
-  int64_t ts = now_epoch_ms();
-  std::string commit_id = sha256_hex(parent_id + ":" + branch + ":" + message + ":" + std::to_string(ts)).substr(0, 16);
+std::string Workspace::begin_proof(VA va) {
+  impl_->proofs.erase(va);
+  const auto parent = head_commit();
+  if (parent.empty() || impl_->get_meta("active_exp_base_commit") != parent)
+    throw std::runtime_error("Proof requires an active experiment at HEAD");
+  return parent;
+}
 
+void Workspace::record_decision(VA va, const std::string& parent, const std::vector<uint8_t>& baseline,
+                                const std::vector<uint8_t>& candidate, Decision decision, uint64_t proof_ms,
+                                const std::string& proof_config) {
+  const auto base_hash = baseline.empty() ? std::string{} : sha256_hex(baseline.data(), baseline.size());
+  const std::string config = proof_config.empty() ? make_proof_config(va, 0) : proof_config;
+  impl_->proofs.insert_or_assign(va, Impl::Proof{parent, base_hash, sha256_hex(candidate.data(), candidate.size()),
+                                               decision, proof_ms, config});
+}
+
+std::string Workspace::make_proof_config(VA va, uint32_t max_loop_iters) const {
+  std::string overlay_hash;
+  {
+    StmtGuard g;
+    prepare_sql(impl_->db, "SELECT overlay_blob_hash FROM working_states WHERE va = ?", &g.stmt);
+    sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(va));
+    if (sqlite3_step(g.stmt) == SQLITE_ROW) overlay_hash = col_text(g.stmt, 0);
+  }
+  if (overlay_hash.empty()) {
+    const std::string cid = impl_->resolve_ref("");
+    StmtGuard g;
+    prepare_sql(impl_->db, "SELECT overlay_blob_hash FROM function_states WHERE commit_id = ? AND va = ?", &g.stmt);
+    sqlite3_bind_text(g.stmt, 1, cid.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(g.stmt, 2, static_cast<sqlite3_int64>(va));
+    if (sqlite3_step(g.stmt) == SQLITE_ROW) overlay_hash = col_text(g.stmt, 0);
+  }
+#ifndef KARYO_VERSION
+#define KARYO_VERSION "unknown"
+#endif
+#ifndef KARYO_LLVM_VERSION
+#define KARYO_LLVM_VERSION "unknown"
+#endif
+#ifndef KARYO_BITWUZLA_VERSION
+#define KARYO_BITWUZLA_VERSION "unknown"
+#endif
+  const std::string cfg = "karyo-proof-v2:arch=" + std::string(arch_name(arch())) +
+                          ":sha256=" + binary_sha256() + ":va=" + std::to_string(va) +
+                          ":fuzz_rounds=0:max_loop_iters=" + std::to_string(max_loop_iters) +
+                          ":overlay=" + overlay_hash +
+                          ":toolchain=karyo-" KARYO_VERSION "+llvm-" KARYO_LLVM_VERSION "+bitwuzla-" KARYO_BITWUZLA_VERSION;
+  return sha256_hex(cfg);
+}
+
+std::string Workspace::commit_experiment(const std::string& message, const std::string& metrics_json) {
+  reject_reserved_metrics(metrics_json);
+  std::string commit_id;
   exec_sql(impl_->db, "BEGIN IMMEDIATE;");
   try {
+    const auto parent_id = head_commit();
+    const auto staged = impl_->require_proofs(parent_id);
+    if (binary_path() != "<raw>" && !binary_sha256().empty()) {
+      const auto image = PEImage::load_file(binary_path());
+      if (image->sha256() != binary_sha256() || image->arch() != arch() || image->image_base() != image_base())
+        throw std::runtime_error("Promotion refused: unwind source identity changed");
+      // PE32 has no Win64 RUNTIME_FUNCTION/.pdata table; only x64 records need prologue validation.
+      if (arch() == Arch::X86_64) {
+        win64::check_directory(*image);
+        for (const auto& row : image->pdata_entries()) {
+          for (VA va : staged) {
+            if (va >= row.start_va && va < row.end_va) {
+              win64::check_unwind(*image, row);
+              break;
+            }
+          }
+        }
+      }
+    }
+    const auto branch = current_branch();
+    const auto ts = now_epoch_ms();
+    commit_id = sha256_hex(parent_id + ":" + branch + ":" + message + ":" + std::to_string(ts)).substr(0, 16);
+
     // 1. Insert commit record
     {
       StmtGuard g;
@@ -583,16 +747,71 @@ std::string Workspace::commit_experiment(const std::string& message, const std::
     }
 
     impl_->set_meta("head_commit", commit_id);
+    for (VA va : staged) {
+      const auto& proof = impl_->proofs.at(va);
+      StmtGuard g;
+      prepare_sql(impl_->db,
+                  "INSERT OR REPLACE INTO patch_records(commit_id, va, proof_ms, proof_config, "
+                  "patch_bytes, section_bytes, patch_sites) VALUES(?, ?, ?, ?, NULL, NULL, NULL)",
+                  &g.stmt);
+      sqlite3_bind_text(g.stmt, 1, commit_id.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(g.stmt, 2, static_cast<sqlite3_int64>(va));
+      sqlite3_bind_int64(g.stmt, 3, static_cast<sqlite3_int64>(proof.proof_ms));
+      sqlite3_bind_text(g.stmt, 4, proof.proof_config.c_str(), -1, SQLITE_TRANSIENT);
+      step_done(impl_->db, g.stmt);
+    }
     exec_sql(impl_->db, "DELETE FROM working_states;");
     exec_sql(impl_->db, "COMMIT;");
   } catch (...) {
     rollback_quietly(impl_->db);
     throw;
   }
+  impl_->proofs.clear();
   return commit_id;
 }
 
+void Workspace::record_patch_metrics(const std::vector<std::pair<VA, uint32_t>>& function_code_sizes,
+                                     uint32_t section_bytes) {
+  const auto head = head_commit();
+  const auto branch = current_branch();
+  std::string branch_commit;
+  {
+    StmtGuard g;
+    prepare_sql(impl_->db, "SELECT commit_id FROM branches WHERE name = ?", &g.stmt);
+    sqlite3_bind_text(g.stmt, 1, branch.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(g.stmt) == SQLITE_ROW) branch_commit = col_text(g.stmt, 0);
+  }
+  if (head.empty() || branch_commit != head) {
+    throw std::runtime_error("Patch record requires HEAD to match the checked-out branch");
+  }
+  if (function_code_sizes.empty()) return;
+  const int sites = static_cast<int>(function_code_sizes.size());
+  exec_sql(impl_->db, "BEGIN IMMEDIATE;");
+  try {
+    for (const auto& [va, code_size] : function_code_sizes) {
+      StmtGuard g;
+      prepare_sql(impl_->db,
+                  "INSERT INTO patch_records(commit_id, va, proof_ms, proof_config, patch_bytes, "
+                  "section_bytes, patch_sites) VALUES(?, ?, 0, '', ?, ?, ?) "
+                  "ON CONFLICT(commit_id, va) DO UPDATE SET patch_bytes=excluded.patch_bytes, "
+                  "section_bytes=excluded.section_bytes, patch_sites=excluded.patch_sites",
+                  &g.stmt);
+      sqlite3_bind_text(g.stmt, 1, head.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(g.stmt, 2, static_cast<sqlite3_int64>(va));
+      sqlite3_bind_int(g.stmt, 3, static_cast<int>(code_size));
+      sqlite3_bind_int64(g.stmt, 4, static_cast<sqlite3_int64>(section_bytes));
+      sqlite3_bind_int(g.stmt, 5, sites);
+      step_done(impl_->db, g.stmt);
+    }
+    exec_sql(impl_->db, "COMMIT;");
+  } catch (...) {
+    rollback_quietly(impl_->db);
+    throw;
+  }
+}
+
 void Workspace::rollback_experiment() {
+  impl_->proofs.clear();
   exec_sql(impl_->db, "BEGIN IMMEDIATE;");
   try {
     exec_sql(impl_->db, "DELETE FROM working_states;");
@@ -612,6 +831,7 @@ void Workspace::rollback_experiment() {
 }
 
 void Workspace::checkout(const std::string& ref) {
+  impl_->proofs.clear();
   std::string cid = impl_->resolve_ref(ref);
   exec_sql(impl_->db, "BEGIN IMMEDIATE;");
   try {

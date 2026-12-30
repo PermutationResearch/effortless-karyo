@@ -12,6 +12,8 @@ import pytest
 import karyo
 from karyo import passes, smt
 
+from promotion_checks import assert_rejected
+
 
 def test_extract_region_single_block_loop_live_outs_and_taint() -> None:
     ir_text = """
@@ -438,7 +440,7 @@ exit:
         assert reloaded is not None
         assert "%op = phi" not in reloaded.text
         assert "%ip = phi" not in reloaded.text
-        exp.commit("proved loop invariants")
+        assert_rejected(proj, exp, "proved loop invariants", {0x140001000: "unknown"})
 
 
 def test_prove_loop_invariants_adversarial_soundness() -> None:

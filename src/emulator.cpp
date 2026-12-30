@@ -28,6 +28,14 @@ constexpr unsigned int KARYO_UC_ARCH_X86 = 4;
 constexpr unsigned int KARYO_UC_MODE_32 = 4;
 constexpr unsigned int KARYO_UC_MODE_64 = 8;
 constexpr int KARYO_UC_ERR_OK = 0;
+constexpr int KARYO_UC_ERR_READ_UNMAPPED = 6;
+constexpr int KARYO_UC_ERR_WRITE_UNMAPPED = 7;
+constexpr int KARYO_UC_ERR_FETCH_UNMAPPED = 8;
+constexpr int KARYO_UC_ERR_INSN_INVALID = 10;
+constexpr int KARYO_UC_ERR_WRITE_PROT = 12;
+constexpr int KARYO_UC_ERR_READ_PROT = 13;
+constexpr int KARYO_UC_ERR_FETCH_PROT = 14;
+constexpr int KARYO_UC_ERR_EXCEPTION = 21;
 constexpr int KARYO_UC_ERR_ARG = 15;
 constexpr uint32_t KARYO_UC_PROT_NONE = 0;
 constexpr uint32_t KARYO_UC_PROT_READ = 1;
@@ -608,6 +616,8 @@ void seed_callee_saved_canaries(Arch arch, EmulationOptions& opts) {
     }
   }
 }
+
+#include "emulator_seh_impl.hpp"
 
 bool compare_emulation_outputs(Arch arch, const EmulationResult& ra, const EmulationResult& rb,
                                bool compare_primary_ret, const std::vector<std::string>& compare_regs,
@@ -1341,7 +1351,34 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
   }
 
   uint64_t until_va = opts.stop_va.value_or(ret_sentinel);
-  err = uc_emu_start(guard.uc, start_va, until_va, 0, opts.max_insns);
+  uint64_t entry_ip = start_va;
+  int dispatch_attempts = 0;
+  std::string seh_error;
+  while (true) {
+    if (hook_ctx.count >= opts.max_insns) {
+      err = KARYO_UC_ERR_OK;  // forces the hit_insn_limit branch below
+      break;
+    }
+    err = uc_emu_start(guard.uc, entry_ip, until_va, 0, opts.max_insns - hook_ctx.count);
+    if (err == KARYO_UC_ERR_OK) break;
+    if (!opts.dispatch_exceptions || arch_ != Arch::X86_64) break;
+    if (++dispatch_attempts > 64) break;
+    const X64Ctx fault_ctx = capture_x64_ctx(guard.uc);
+    ClassifiedException ce;
+    if (!classify_x64_exception(guard.uc, err, fault_ctx, ce)) break;
+    auto dres = dispatch_x64_exception(guard.uc, image, opts, hook_ctx, ce, fault_ctx, ret_sentinel);
+    res.exceptions.push_back(dres.record);
+    if (dres.outcome == SehDispatchResult::Outcome::Handled ||
+        dres.outcome == SehDispatchResult::Outcome::Resumed) {
+      if (!apply_x64_ctx(guard.uc, dres.resume_ctx)) break;
+      entry_ip = dres.resume_ctx.rip;
+      continue;
+    }
+    if (dres.outcome == SehDispatchResult::Outcome::Error) {
+      seh_error = dres.error;
+    }
+    break;
+  }
   res.insns_executed = hook_ctx.count;
   res.trace_truncated = hook_ctx.trace_truncated;
   res.halted_at_noreturn = hook_ctx.stopped_at_noreturn;
@@ -1363,7 +1400,7 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
     if (res.insns_executed >= opts.max_insns) {
       res.hit_insn_limit = true;
     }
-    res.error = uc_strerror(err);
+    res.error = seh_error.empty() ? std::string(uc_strerror(err)) : seh_error;
   }
 
   // Capture requested memory snapshots (and overlay view for post-unpack disassembly!)
@@ -1618,7 +1655,8 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a
                                                           VA va_b, const std::vector<EmulationInputCase>& cases,
                                                           const OverlayMap* base_overlay_a,
                                                           const OverlayMap* base_overlay_b, bool stub_iat,
-                                                          size_t max_insns, const CpuidMap& cpuid) {
+                                                          size_t max_insns, const CpuidMap& cpuid,
+                                                          const std::unordered_set<VA>* function_instructions) {
   if (cases.empty()) {
     return differential_test(image_a, va_a, image_b, va_b, 24, max_insns, base_overlay_a, base_overlay_b, cpuid);
   }
@@ -1632,6 +1670,11 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a
   const Arch arch = image_a.arch();
   MicroEmulator emu(arch);
   const char* ret_reg = (arch == Arch::X86_64) ? "rax" : "eax";
+  const bool track_coverage = function_instructions != nullptr && !function_instructions->empty();
+  std::unordered_set<VA> reached_instructions;
+  if (track_coverage) {
+    out.instructions_total = function_instructions->size();
+  }
 
   for (size_t ci = 0; ci < cases.size(); ++ci) {
     const auto& ic = cases[ci];
@@ -1639,7 +1682,7 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a
     OverlayMap ovb = base_overlay_b ? base_overlay_b->clone() : image_b.clone_overlay();
 
     EmulationOptions opts;
-    opts.record_trace = false;
+    opts.record_trace = track_coverage;
     opts.count_insns = true;
     opts.stub_iat = stub_iat;
     opts.max_insns = max_insns;
@@ -1662,6 +1705,15 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a
     vr.patched_halted = rb.halted_cleanly;
     vr.orig_insns = ra.insns_executed;
     vr.patched_insns = rb.insns_executed;
+    if (track_coverage) {
+      for (const VA pc : ra.executed_pcs) {
+        if (function_instructions->contains(pc) && reached_instructions.insert(pc).second) {
+          ++vr.new_instructions;
+          ++out.instructions_covered;
+        }
+      }
+      if (ra.trace_truncated) out.trace_truncated = true;
+    }
 
     out.total_insns_a += ra.insns_executed;
     out.total_insns_b += rb.insns_executed;
@@ -1686,6 +1738,10 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a
   out.passed = out.reason.empty();
   if (out.passed) {
     out.reason = "All relocated-PE InputCase emulations matched";
+  }
+  if (track_coverage) {
+    out.fully_covered =
+        out.instructions_total > 0 && out.instructions_covered == out.instructions_total && !out.trace_truncated;
   }
   return out;
 }

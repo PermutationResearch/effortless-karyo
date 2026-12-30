@@ -18,6 +18,23 @@ std::string sha256_bytes(const uint8_t* data, size_t len) {
   return llvm::toHex(digest, /*LowerCase=*/true);
 }
 
+uint16_t read_u16(const std::vector<uint8_t>& b, size_t off) {
+  uint16_t v = 0;
+  std::memcpy(&v, b.data() + off, sizeof(v));
+  return v;
+}
+
+uint32_t read_u32(const std::vector<uint8_t>& b, size_t off) {
+  uint32_t v = 0;
+  std::memcpy(&v, b.data() + off, sizeof(v));
+  return v;
+}
+
+uint64_t read_u64(const std::vector<uint8_t>& b, size_t off) {
+  uint64_t v = 0;
+  std::memcpy(&v, b.data() + off, sizeof(v));
+  return v;
+}
 }  // namespace
 
 std::shared_ptr<PEImage> PEImage::load_file(const std::string& path) {
@@ -35,6 +52,9 @@ std::shared_ptr<PEImage> PEImage::load_file(const std::string& path) {
 }
 
 std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes, const std::string& name) {
+  if (bytes.size() >= 4 && bytes[0] == 0x7f && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F') {
+    return load_elf_bytes(bytes, name);
+  }
   LIEF::PE::ParserConfig cfg = LIEF::PE::ParserConfig::default_conf();
   std::unique_ptr<LIEF::PE::Binary> pe = LIEF::PE::Parser::parse(bytes, cfg);
   if (!pe) {
@@ -276,6 +296,66 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes, 
 
   return img;
 }
+std::shared_ptr<PEImage> PEImage::load_elf_bytes(const std::vector<uint8_t>& bytes, const std::string& name) {
+  constexpr size_t kEhdrSize = 64;
+  constexpr size_t kPhdrSize = 56;
+  if (bytes.size() < kEhdrSize) {
+    throw std::runtime_error("Truncated ELF64 header: " + name);
+  }
+  if (bytes[4] != 2 || bytes[5] != 1) {
+    throw std::runtime_error("ELF first rung supports little-endian ELF64 only: " + name);
+  }
+  const uint16_t e_type = read_u16(bytes, 16);
+  const uint16_t e_machine = read_u16(bytes, 18);
+  const VA e_entry = read_u64(bytes, 24);
+  const uint64_t e_phoff = read_u64(bytes, 32);
+  const uint64_t e_shoff = read_u64(bytes, 40);
+  const uint16_t e_phentsize = read_u16(bytes, 54);
+  const uint16_t e_phnum = read_u16(bytes, 56);
+  const uint16_t e_shnum = read_u16(bytes, 60);
+  if (e_type != 2 || e_machine != 62) {
+    throw std::runtime_error("ELF first rung supports x86-64 ET_EXEC only: " + name);
+  }
+  if (e_phnum != 1 || e_phentsize < kPhdrSize || e_shoff != 0 || e_shnum != 0) {
+    throw std::runtime_error("ELF first rung supports one PT_LOAD with no section headers: " + name);
+  }
+  if (e_phoff + kPhdrSize > bytes.size()) {
+    throw std::runtime_error("Truncated ELF program header: " + name);
+  }
+  const uint32_t p_type = read_u32(bytes, static_cast<size_t>(e_phoff));
+  const uint32_t p_flags = read_u32(bytes, static_cast<size_t>(e_phoff + 4));
+  const uint64_t p_offset = read_u64(bytes, static_cast<size_t>(e_phoff + 8));
+  const VA p_vaddr = read_u64(bytes, static_cast<size_t>(e_phoff + 16));
+  const uint64_t p_filesz = read_u64(bytes, static_cast<size_t>(e_phoff + 32));
+  const uint64_t p_memsz = read_u64(bytes, static_cast<size_t>(e_phoff + 40));
+  if (p_type != 1 || p_flags != 7) {
+    throw std::runtime_error("ELF first rung supports one RWX PT_LOAD only: " + name);
+  }
+  if (p_filesz > p_memsz || p_offset + p_filesz > bytes.size()) {
+    throw std::runtime_error("ELF PT_LOAD exceeds file bounds: " + name);
+  }
+  if (e_entry < p_vaddr || e_entry >= p_vaddr + p_memsz) {
+    throw std::runtime_error("ELF entry point lies outside the PT_LOAD segment: " + name);
+  }
+  auto img = std::shared_ptr<PEImage>(new PEImage());
+  img->arch_ = Arch::X86_64;
+  img->image_base_ = p_vaddr;
+  img->entry_point_ = e_entry;
+  img->path_ = name;
+  img->sha256_ = sha256_bytes(bytes.data(), bytes.size());
+  SectionInfo si;
+  si.name = ".text";
+  si.va = p_vaddr;
+  si.virtual_size = p_memsz;
+  si.raw_size = p_filesz;
+  si.perm = MemPerm::Read | MemPerm::Write | MemPerm::Exec;
+  img->sections_.push_back(si);
+  std::vector<uint8_t> mapped(static_cast<size_t>(p_memsz), 0);
+  std::memcpy(mapped.data(), bytes.data() + static_cast<size_t>(p_offset), static_cast<size_t>(p_filesz));
+  img->base_overlay_.add_region(p_vaddr, std::move(mapped), MemoryMutability::Constant, "elf:pt_load");
+  return img;
+}
+
 
 std::shared_ptr<PEImage> PEImage::from_raw_code(Arch arch, VA image_base, VA code_va, const std::vector<uint8_t>& code,
                                                 const std::string& name) {

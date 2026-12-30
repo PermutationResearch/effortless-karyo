@@ -197,6 +197,10 @@ struct SymFunctionResult {
   bool timed_out = false;
   std::string unsound_reason;
   std::map<size_t, smt::Expr> state_out;
+  // Path constraints captured per block/conditional branch for witness solving.
+  std::map<std::string, smt::Expr> block_reach;
+  std::map<std::string, smt::Expr> branch_true;
+  std::map<std::string, smt::Expr> branch_false;
   // Per `@karyo.jump_indirect`: (call, insn_va, block_name, reachability_bool, target_bv)
   struct IndirectJumpSite {
     const llvm::CallInst* call = nullptr;

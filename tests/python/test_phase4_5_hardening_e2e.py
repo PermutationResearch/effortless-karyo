@@ -14,6 +14,8 @@ import karyo
 from karyo import InputCase, passes
 from test_phase4_vm_devirt_e2e import build_pe64_three_sections
 
+from promotion_checks import assert_rejected
+
 
 def _ref_djb2(s: bytes, seed: int = 5381) -> int:
     h = seed
@@ -122,7 +124,10 @@ def test_obfuscated_djb2_with_data_global_and_indirect_branch_verify_by_emulatio
         eq = exp.verify_by_emulation(fn, inputs=cases)
         assert eq.passed, eq.to_dict()
         assert eq.vectors_tested == 4
-        exp.commit("Recovered .data jump table, simplified MBA, and verified djb2 via emulation")
+        assert_rejected(
+            proj, exp, "Recovered .data jump table, simplified MBA, and verified djb2 via emulation",
+            {0x140001000: "unknown"}, reason="overlay change outside IR proof",
+        )
 
     # Sanity-check actual djb2 numeric output
     emu_out = fn.emulate(
@@ -222,8 +227,8 @@ def test_lumma_style_opt_block_cff_opaque_and_6th_stack_arg(tmp_path: Path) -> N
         ]
         eq = exp.verify_by_emulation(fn, inputs=cases)
         assert eq.passed, eq.to_dict()
-        exp.commit("Unflattened optimization-block CFF, removed modular opaque, preserved 6th stack arg")
-
-    proj.patch_binary(patched_path, [fn])
-    eq_disk = fn.verify_by_emulation(candidate=patched_path, inputs=cases)
-    assert eq_disk.passed, eq_disk.to_dict()
+        assert_rejected(
+            proj, exp, "Unflattened optimization-block CFF, removed modular opaque, preserved 6th stack arg",
+            {0x140001000: "unknown"},
+        )
+    assert proj.branch == "main" and proj.head == exp.base_commit

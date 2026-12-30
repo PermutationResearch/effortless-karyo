@@ -168,6 +168,7 @@ class EmulationResult:
     mem_writes: Final[List[MemWriteEvent]]
     mem_reads: Final[List[MemReadEvent]]
     bp_hits: Final[List[BreakpointHit]]
+    exceptions: Final[List[Dict[str, Any]]]
     error: Final[str]
     def apply_snapshots(self, overlay: Any, const: bool = True, label: str = "emu_snap") -> None: ...
 
@@ -181,6 +182,7 @@ class VectorDiffResult:
     patched_halted: Final[bool]
     orig_insns: Final[int]
     patched_insns: Final[int]
+    new_instructions: Final[int]
     reason: Final[str]
     def to_dict(self) -> Dict[str, Any]: ...
 
@@ -190,6 +192,11 @@ class DifferentialTestResult:
     vectors_tested: Final[int]
     total_insns_a: Final[int]
     total_insns_b: Final[int]
+    instructions_total: Final[int]
+    instructions_covered: Final[int]
+    fully_covered: Final[bool]
+    trace_truncated: Final[bool]
+    coverage_percent: Final[float]
     failing_input: Final[Dict[str, int]]
     expected_ret: Final[int]
     actual_ret: Final[int]
@@ -218,6 +225,14 @@ class EquivProof:
     equivalent: Final[bool]
     fuzz_passed: Final[bool]
     counterexample: Final[Dict[str, int]]
+    reason: Final[str]
+    def to_dict(self) -> Dict[str, Any]: ...
+
+
+class Witness:
+    satisfiable: Final[bool]
+    status: Final[str]
+    values: Final[Dict[str, int]]
     reason: Final[str]
     def to_dict(self) -> Dict[str, Any]: ...
 
@@ -1167,6 +1182,26 @@ class Project:
         extra_edges: Optional[Dict[int, List[int]]] = None,
         max_blocks: int = 4096,
     ) -> CFG: ...
+    def build_trace_cfg(
+        self,
+        executed_pcs: Sequence[int],
+        overlay: Optional[OverlayMap] = None,
+        extra_edges: Optional[Dict[int, List[int]]] = None,
+        max_blocks: int = 4096,
+    ) -> CFG: ...
+    def lift_trace_function(
+        self,
+        va: int,
+        executed_pcs: Sequence[int],
+        overlay: Optional[OverlayMap] = None,
+        eliminate_dead_flags: bool = True,
+        promote_registers: bool = True,
+        fold_overlay: bool = True,
+        raw_state_abi: bool = False,
+        opt_pipeline: str = ...,
+        extra_edges: Optional[Dict[int, List[int]]] = None,
+        max_blocks: int = 4096,
+    ) -> LiftedModule: ...
     def lift_function(
         self,
         va: int,
@@ -1217,6 +1252,7 @@ class Project:
         capture_read_regs: bool = False,
         fast_forward: bool = False,
         break_on_pc_hits: Optional[Sequence[Any]] = None,
+        dispatch_exceptions: bool = True,
     ) -> EmulationResult: ...
     def capture_trace_snapshot(
         self,
@@ -1319,9 +1355,11 @@ class Project:
         add_imports: Optional[Dict[str, Sequence[str]]] = None,
         raw_patches: Optional[Sequence[Tuple[int, bytes]]] = None,
         import_rewrites: Optional[Dict[int, str]] = None,
+        seh: Any = None,
     ) -> PatchReport: ...
     def history(self, limit: int = 50) -> List[Dict[str, Any]]: ...
     def begin_experiment(self, name: str) -> str: ...
+    def prove_staged(self, va: int, max_loop_iters: int = 4) -> EquivProof: ...
     def commit_experiment(self, message: str = "", metrics_json: str = "{}") -> str: ...
     def rollback_experiment(self) -> None: ...
     def checkout(self, ref: str) -> None: ...
@@ -1349,6 +1387,34 @@ def smt_verify_equiv(
     timeout_ms: int = 5000,
     max_loop_iters: int = 4,
 ) -> EquivProof: ...
+
+
+def smt_solve_branch(
+    module: LiftedModule,
+    block: str,
+    take_true: bool = True,
+    overlay: Optional[OverlayMap] = None,
+    timeout_ms: int = 1000,
+    max_loop_iters: int = 4,
+) -> Witness: ...
+
+
+def smt_solve_reach(
+    module: LiftedModule,
+    block: str,
+    overlay: Optional[OverlayMap] = None,
+    timeout_ms: int = 1000,
+    max_loop_iters: int = 4,
+) -> Witness: ...
+
+
+def smt_solve_return(
+    module: LiftedModule,
+    value: int,
+    overlay: Optional[OverlayMap] = None,
+    timeout_ms: int = 1000,
+    max_loop_iters: int = 4,
+) -> Witness: ...
 
 
 def lookup_win32_api(name: str) -> Optional[Win32ApiSig]: ...

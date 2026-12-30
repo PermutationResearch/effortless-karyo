@@ -117,9 +117,17 @@ class Project {
   CFG build_cfg(VA va, const OverlayMap* overlay = nullptr,
                 const std::unordered_map<VA, std::vector<VA>>& extra_edges = {}, size_t max_blocks = 4096) const;
 
+  /// Recovers blocks from a concrete execution trace and lifts that trace CFG to LLVM IR.
+  std::unique_ptr<LiftedModule> lift_trace_function(
+      VA va, const std::vector<VA>& executed_pcs, const OverlayMap* overlay = nullptr, const LiftOptions& opts = {},
+      const std::unordered_map<VA, std::vector<VA>>& extra_edges = {}, size_t max_blocks = 4096);
+
   std::unique_ptr<LiftedModule> lift_function(VA va, const OverlayMap* overlay = nullptr, const LiftOptions& opts = {},
                                               const std::unordered_map<VA, std::vector<VA>>& extra_edges = {},
                                               size_t max_blocks = 4096);
+
+  /// Prove the persisted candidate against HEAD, or a fresh default lift for a first edit.
+  EquivResult prove_staged(VA va, uint32_t max_loop_iters = 4);
 
   /// Interleaved CFG <-> LLVM <-> SMT recovery loop: iteratively lifts `va`, enumerates
   /// indirect branch targets via Bitwuzla + OverlayMap, expands the CFG, and re-lifts into native
@@ -208,6 +216,10 @@ class Project {
 
  private:
   Project() = default;
+  std::unique_ptr<LiftedModule> build_lift(VA va, const OverlayMap* overlay, const LiftOptions& opts,
+                                          const std::unordered_map<VA, std::vector<VA>>& extra_edges,
+                                          size_t max_blocks);
+  std::vector<uint8_t> original_bitcode(VA va, const LiftedModule& candidate);
 
   mutable std::recursive_mutex mutex_;
   std::shared_ptr<PEImage> image_;

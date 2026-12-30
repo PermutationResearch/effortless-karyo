@@ -7,6 +7,8 @@ import struct
 import karyo
 from karyo import LiftedIR, OverlayMap, passes, smt
 
+from promotion_checks import assert_rejected
+
 _WIN64_HEADER = """\
 target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-pc-windows-msvc"
@@ -104,15 +106,18 @@ entry:
         ok, err = ir_emu.verify()
         assert ok, err
         assert ir_emu.metrics.block_count >= 3
-        exp.commit("Diamond split lowered")
-    emu_res = fn.verify_by_emulation(
-        inputs=[
-            karyo.InputCase(args=[1, 0]),  # NULL rdx must NEVER be speculatively loaded!
-            karyo.InputCase(args=[0, struct.pack("<I", 0xDEADBEEF)]),
-        ],
-        overlay=ov_emu,
-    )
-    assert emu_res.passed, emu_res.to_dict()
+        emu_res = fn.verify_by_emulation(
+            inputs=[
+                karyo.InputCase(args=[1, 0]),  # NULL rdx must NEVER be speculatively loaded!
+                karyo.InputCase(args=[0, struct.pack("<I", 0xDEADBEEF)]),
+            ],
+            overlay=ov_emu,
+        )
+        assert emu_res.passed, emu_res.to_dict()
+        assert_rejected(
+            proj, exp, "Diamond split lowered",
+            {0x140001000: "counterexample_found"}, reason="overlay change outside IR proof",
+        )
 
 
 def test_overlay_fold_mixed_trust_const_and_undef_guards():

@@ -1792,6 +1792,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
     }
     rewrite_iat_calls();
     lm->run_passes(opts.opt_pipeline, &mem);
+    lm->run_passes("localize_stack_frame", &mem);
     rewrite_iat_calls();
   } else {
     if (opts.fold_overlay_constants) {

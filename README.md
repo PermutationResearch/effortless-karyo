@@ -23,8 +23,12 @@ Karyo models deobfuscation as a programmable, iterative pipeline (**x86/x64 -> S
 - **Transactional Workspace:** Every transformation runs inside an explicit `experiment()` branch with automatic IR metrics diffs, snapshots, `commit`, and `rollback`—built for iterative, trial-and-verify agent workflows.
 - **Pure-P-Code Concolic Explorer & Direct-SSA Lifter:** Explores obfuscated functions and VMs purely at the SLEIGH P-Code level using a hash-consed expression DAG (`ValueGraph`), copy-on-write byte-granular state (`EvalState`), finite-domain/`KnownBits` reasoning (`ValueFacts`), and staged topological diamond/loop joins—then emits clean SSA LLVM IR in a single pass with zero register-alloca bloat. Supports configurable `NodeKey`/VPC tracking, programmable call boundaries and incremental `ConcolicSession.resume()` for interactive indirect-jump resolution.
 - **Layered `OverlayMap` & Fast-Path Unicorn Micro-Emulation:** Layer runtime snapshots (decrypted bytecode, unpacked `.data`, resolved handler tables) with explicit `Constant`/`Mutable`/`Volatile` memory policies on top of the PE image, driven by fast-path Unicorn breakpoints, watchpoints, TEB/PEB setup, and wildcard pattern scanning (`find_pattern`).
-- **Formal (`Bitwuzla`) & Differential (`Unicorn`) Verification:** Read-only Bitwuzla SMT engine with loop-immune Cone-of-Influence slicing and per-output equivalence proofs (`smt.verify_equiv`), complemented by side-by-side relocated-PE Unicorn differential testing (`verify_by_emulation`) with auto-marshaled `InputCase` buffers and ABI checks.
-- **ASLR-Safe bin2bin COFF Codegen & PE Patching:** Compiles simplified LLVM IR directly to Windows COFF (`.obj`) with native relocations, Win64/x86 ABI shims, non-destructive IAT extension (`add_imports` / `import_rewrites`), `.pdata`/`.reloc` updates, and in-place (`wipe_ranges`) or `.karyo`-section detour patching. **SEH TODO**
+- **Formal (`Bitwuzla`) & Differential (`Unicorn`) Verification:** Read-only Bitwuzla SMT engine with loop-immune Cone-of-Influence slicing and per-output equivalence proofs (`smt.verify_equiv`), complemented by side-by-side relocated-PE Unicorn differential testing (`verify_by_emulation`) with auto-marshaled `InputCase` buffers, ABI checks, and replay instruction-coverage reporting (`fully_covered`, `coverage_percent`).
+- **Trace Acceptance by Replay:** `karyo.replay_trace` / `karyo.replay_corpus` lift the union of concrete traces, fold untaken `unexplored` arms, re-emulate the rebuilt function on every input, and report observed CFG edge coverage (`missing_edges`, `folded_branches`).
+- **ASLR-Safe bin2bin COFF Codegen & PE Patching:** Compiles simplified LLVM IR directly to Windows COFF (`.obj`) with native relocations, Win64/x86 ABI shims, non-destructive IAT extension (`add_imports` / `import_rewrites`), `.pdata`/`.reloc` updates, and in-place (`wipe_ranges`) or `.karyo`-section detour patching. `patch_binary(..., seh={orig_va: SehSpec(...)})` emits Win64 C scope-table handler metadata (`__C_specific_handler`) for rebuilt functions.
+- **PE Cleanup Post-Pass:** `karyo.clean_pe(src, out, erase_sections=[".vmp"])` erases dead sections, compacts raw file data, prunes `.pdata`/base-relocation entries inside erased VA ranges, and rebuilds PE headers and checksum (fails closed when any other data directory points into an erased section).
+- **Win64 Exception Handling:** `proj.seh_info(va)` reads `UNWIND_INFO`, C scope tables, MSVC C++ `FuncInfo`, and LSDA call sites; x64 `proj.emulate` dispatches CPU faults (`int3`, divide-by-zero, illegal instruction, access violations) through `.pdata` C scope tables, running `__except` filters/targets and `__finally` funclets (records exposed via `EmulationResult.exceptions`).
+- **Minimal ELF first rung:** `create()` also accepts a tiny x86-64 ELF with one RWX `PT_LOAD` and no sections/relocations/dynamic linking (test-corpus seed, not general ELF support).
 
 ### Getting started
 
@@ -74,7 +78,7 @@ VMP Un-mutation:
 
 **Karyo** is experimental software, and as any software, not free of bugs. Feel free to [report bugs and request features via GitHub Issues](https://github.com/eversinc33/Karyo/issues). Please include a minimal reproducer (or the sample) and have your agent generate a bug summary.
 
-You still need ~3 braincells and some money for an AI sub for Karyo to work. I will only support malware analysis use cases - anything else (DRM, AC, other protected software) will be ignored.
+You still need ~3 braincells and some money for an AI sub for Karyo to work.
 
 Also, run Karyo in a VM if you care about security. As a 50k LoC LLM generated project, expect memory corruption bugs which can *theoretically* execute code in the lifter.
 

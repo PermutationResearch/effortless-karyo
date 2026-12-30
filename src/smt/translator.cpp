@@ -594,6 +594,7 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
 
       SymState st = merge_incoming(bb, edges);
       if (out.timed_out) return finish_timeout();
+      if (!st.reach.is_false()) out.block_reach[bb->getName().str()] = st.reach;
 
       auto push_edge = [&](const llvm::BasicBlock* succ, const smt::Expr& cond, const SymState& cur_st) {
         smt::Expr full_c = (cur_st.reach && cond).simplify();
@@ -1087,6 +1088,9 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
               out.ub_triggered = (out.ub_triggered || st.reach).simplify();
             }
             smt::Expr cb = (cv == ctx_.bv_val(1, 1)).simplify();
+            const std::string bname = bb->getName().str();
+            out.branch_true[bname] = (st.reach && cb).simplify();
+            out.branch_false[bname] = (st.reach && !cb).simplify();
             push_edge(br->getSuccessor(0), cb, st);
             push_edge(br->getSuccessor(1), !cb, st);
           }

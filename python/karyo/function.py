@@ -60,6 +60,10 @@ class Function:
         ov_handle = overlay._handle if overlay is not None else None
         return self._project._handle.build_cfg(self.va, ov_handle, extra_edges, max_blocks)
 
+    def seh(self, overlay: Optional[OverlayMap] = None) -> Any:
+        """Win64 unwind/SEH metadata for this function, if its `.pdata` row is present."""
+        return self._project.seh_info(self.va, overlay=overlay)
+
     def lift(
         self,
         overlay: Optional[OverlayMap] = None,

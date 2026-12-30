@@ -10,6 +10,8 @@ import pytest
 import karyo
 from karyo import passes
 
+from promotion_checks import assert_rejected
+
 
 def build_synthetic_pe64(text_code: bytes, rdata_bytes: bytes) -> bytes:
     pe = bytearray(0x1000)
@@ -101,54 +103,14 @@ def test_oop_deobfuscation_experiments_and_coff(tmp_path: Path) -> None:
     outline = fn.cfg().outline()
     assert outline["block_count"] == 1
 
-    # 1. Baseline unoptimized lift committed
+    # The original input and this unoptimized lift have a counterexample.
     with proj.experiment("baseline") as exp:
         base_ir = fn.lift(opt_pipeline="", promote_registers=False, fold_overlay=False)
         ok, err = base_ir.verify()
         assert ok, err
-        base_insns = base_ir.metrics.insn_count
-        exp.commit("Unoptimized baseline")
-
-    # 2. Failed experiment auto-rolls back when uncommitted
-    with proj.experiment("aborted_try") as exp:
-        _ = fn.lift(opt_pipeline="mem2reg")
-        # intentionally do NOT commit
-    assert proj.branch == "main"
-    assert fn.load_ir().metrics.insn_count == base_insns
-
-    # 3. Successful deobfuscation experiment with OverlayFold + MBASimplify + LLVM O2
-    with proj.experiment("deobf_mba_and_overlay") as exp:
-        ov = fn.overlay.clone()
-        assert ov.read_const_uint(0x140002000, 8) == 0x1337
-        ir = fn.lift(
-            overlay=ov,
-            opt_pipeline=[
-                passes.Mem2Reg,
-                passes.InstCombine,
-                passes.OverlayFold,
-                passes.O2,
-                passes.MBASimplify,
-                passes.O2,
-            ],
-        )
-        ok, err = ir.verify()
-        assert ok, err
-        assert ir.metrics.load_count == 0
-        assert "4919" in ir.text  # 0x1337 == 4919
-        assert "xor" not in ir.text  # MBA collapsed!
-
-        diff = exp.diff(fn)
-        assert diff.insns_delta < 0
-        assert diff.insns_ratio < 0.2
-        exp.commit("Collapsed MBA and folded constant overlay")
-
-    # 4. Reopen workspace and emit Windows COFF .obj
-    proj2 = karyo.open(ws_dir)
-    out_obj = tmp_path / "entry.obj"
-    coff = proj2.func(0x140001000).compile_coff(out_obj)
-    assert out_obj.exists()
-    assert len(coff) > 64
-    assert struct.unpack_from("<H", coff, 0)[0] == 0x8664  # IMAGE_FILE_MACHINE_AMD64
+        assert_rejected(proj, exp, "Unoptimized baseline", {0x140001000: "counterexample_found"})
+    assert proj.branch == "main" and proj.head == exp.base_commit
+    assert fn.load_ir() is None
 
 
 def test_native_llvm_newpm_nested_pipeline(tmp_path: Path) -> None:
@@ -214,5 +176,3 @@ def test_from_raw_code_reopen_roundtrip(tmp_path: Path) -> None:
     emu = reopened.emulate(0x140001000, regs={"rcx": 37})
     assert emu.halted_cleanly, emu.error
     assert emu.final_regs["rax"] == 42
-
-

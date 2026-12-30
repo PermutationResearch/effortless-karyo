@@ -10,6 +10,24 @@
 
 namespace karyo {
 
+struct PatchSehScope {
+  /// Byte offsets relative to the rebuilt function entry.
+  uint32_t begin_offset = 0;
+  uint32_t end_offset = 0;
+  /// `__except` target VA; 0 marks a `__finally` scope.
+  VA jump_target_va = 0;
+  /// `__except` filter VA; 0 means catch-all (`EXCEPTION_EXECUTE_HANDLER`).
+  VA filter_va = 0;
+  /// `__finally` funclet VA (used when `jump_target_va == 0`).
+  VA finally_va = 0;
+};
+
+struct PatchSehSpec {
+  /// Language exception handler VA (normally `__C_specific_handler`).
+  VA handler_va = 0;
+  std::vector<PatchSehScope> scopes;
+};
+
 struct PatchExtras {
   /// Non-destructively extends the PE32+ Import Directory (preserving all existing IAT RVAs)
   /// with `dll_name -> [func_name, ...]`. Newly added imports are immediately usable by both
@@ -21,8 +39,11 @@ struct PatchExtras {
   /// their 4-byte displacement to target the `.kimp` thunk; 6-byte `FF 15` (`call [mem]`) sites
   /// preserve `FF 15` (`call [iat]`); `FF 25` jumps or non-call stub entries write 6-byte `FF 25` (`jmp [iat]`).
   std::unordered_map<VA, std::string> import_rewrites;
+  /// Per-original-function Win64 C scope table metadata (`__C_specific_handler`) emitted into
+  /// `.karyo` and wired into the rebuilt function's `.pdata` entry.
+  std::unordered_map<VA, PatchSehSpec> seh;
 
-  bool empty() const { return add_imports.empty() && raw_patches.empty() && import_rewrites.empty(); }
+  bool empty() const { return add_imports.empty() && raw_patches.empty() && import_rewrites.empty() && seh.empty(); }
 };
 
 struct FunctionPatchSpec {

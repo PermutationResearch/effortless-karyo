@@ -1,4 +1,4 @@
-"""Transactional experiment sessions with optional SMT proof gates."""
+"""Transactional experiment sessions with mandatory proof of staged changes."""
 
 from __future__ import annotations
 
@@ -36,6 +36,13 @@ class Experiment:
     def diff(self, fn: Union[int, "Function"]) -> ExperimentDiff:
         va = fn.va if isinstance(fn, Function) else int(fn)
         return self._project._handle.diff_function(va, self.base_commit, "")
+
+    def prove_staged(self, fn: Union[int, "Function"], max_loop_iters: int = 4) -> _smt_mod.EquivProof:
+        """Prove the stored edit against HEAD or a fresh default lift of the pinned input."""
+        if not self._active:
+            raise RuntimeError("Experiment is not active")
+        va = fn.va if isinstance(fn, Function) else int(fn)
+        return self._project._handle.prove_staged(va, max_loop_iters)
 
     def verify_equiv(
         self,
@@ -89,7 +96,7 @@ class Experiment:
         """Links & relocates the staged (or `candidate`) IR into an in-memory patched PE image
         and verifies equivalence against the original function across `inputs`."""
         f_obj = fn if isinstance(fn, Function) else self._project.func(int(fn))
-        return f_obj.verify_by_emulation(
+        result = f_obj.verify_by_emulation(
             candidate=candidate,
             inputs=inputs,
             use_raw_state_shim=use_raw_state_shim,
@@ -98,6 +105,16 @@ class Experiment:
             overlay=overlay,
             cpuid=cpuid,
         )
+
+        # A positive differential check requests a separate native proof for a first edit.
+        # Its verdict alone never authorizes a save. Explicit candidates remain diagnostic.
+        if (
+            self._active and candidate is None and overlay is None and not cpuid
+            and result.passed and result.vectors_tested > 0 and f_obj._project is self._project
+            and f_obj.load_ir(self.base_commit) is None
+        ):
+            self.prove_staged(f_obj)
+        return result
 
     def commit(self, message: str = "", metrics: Optional[Dict[str, Any]] = None) -> str:
         if not self._active:

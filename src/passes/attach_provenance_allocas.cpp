@@ -771,6 +771,19 @@ uint32_t attach_provenance_alloca_accesses(llvm::Function& fn, llvm::AllocaInst*
       ++attached;
     }
   }
+  if (attached != 0) {
+    llvm::SmallVector<llvm::IntToPtrInst*, 8> dead_itps;
+    for (auto& BB : fn) {
+      for (auto& I : BB) {
+        if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(&I); itp && itp->use_empty()) {
+          dead_itps.push_back(itp);
+        }
+      }
+    }
+    for (llvm::IntToPtrInst* itp : dead_itps) {
+      itp->eraseFromParent();
+    }
+  }
   return attached;
 }
 

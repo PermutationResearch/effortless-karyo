@@ -4,6 +4,7 @@
 #include <karyo/x86_reg_layout.hpp>
 
 #include "pe_runtime_stubs.hpp"
+#include "win64_unwind.hpp"
 
 #include <LIEF/PE.hpp>
 #include <Zydis/Zydis.h>
@@ -697,6 +698,8 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
   }
 
   std::vector<std::pair<VA, VA>> written_detour_intervals;
+  std::vector<std::array<uint32_t, 3>> new_rt_entries;
+  VA stack_probe = 0;
   VA placed_karyo_va = 0;
   size_t placed_karyo_size = 0;
 
@@ -1300,7 +1303,6 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     // Collect new COFF .pdata entries and subtract their intervals from any overlapping
     // surviving original .pdata entries so Windows RtlLookupFunctionEntry sees strictly
     // sorted, non-overlapping [begin, end) ranges (even when patching inside a monolithic .pdata).
-    std::vector<std::array<uint32_t, 3>> new_rt_entries;
     for (auto& lay : layouts) {
       if (arch == Arch::X86_64 && lay.has_shim && lay.shim_unwind_size > 0) {
         uint32_t begin = static_cast<uint32_t>((karyo_va + lay.shim_offset) - image_base);
@@ -1330,6 +1332,93 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
           }
           new_rt_entries.push_back({begin, end, unwind});
         }
+      }
+    }
+
+    // Emit optional Win64 C scope-table metadata (`__C_specific_handler`) for rebuilt functions.
+    if (arch == Arch::X86_64 && !extras.seh.empty()) {
+      const uint32_t karyo_rva_base = static_cast<uint32_t>(karyo_va - image_base);
+      auto va_to_rva = [&](VA va, const char* what) -> uint32_t {
+        if (va < image_base) throw std::runtime_error(std::string("PEPatcher: SEH ") + what + " VA below image_base");
+        const uint64_t rva = va - image_base;
+        if (rva > UINT32_MAX) throw std::runtime_error(std::string("PEPatcher: SEH ") + what + " RVA out of range");
+        return static_cast<uint32_t>(rva);
+      };
+      for (size_t i = 0; i < specs.size() && i < report.functions.size(); ++i) {
+        auto seh_it = extras.seh.find(specs[i].original_va);
+        if (seh_it == extras.seh.end()) continue;
+        const auto& seh = seh_it->second;
+        if (seh.handler_va == 0) throw std::runtime_error("PEPatcher: SEH spec requires nonzero handler_va");
+        const VA fn_va = report.functions[i].injected_code_va;
+        const uint32_t fn_rva = va_to_rva(fn_va, "function");
+        const uint32_t fn_end_rva = fn_rva + report.functions[i].code_size;
+        if (fn_end_rva <= fn_rva) throw std::runtime_error("PEPatcher: SEH function range is empty");
+
+        size_t row_idx = new_rt_entries.size();
+        for (size_t ri = 0; ri < new_rt_entries.size(); ++ri) {
+          const auto& r = new_rt_entries[ri];
+          if (r[0] <= fn_rva && fn_rva < r[1]) {
+            if (row_idx == new_rt_entries.size() ||
+                (r[1] - r[0]) < (new_rt_entries[row_idx][1] - new_rt_entries[row_idx][0])) {
+              row_idx = ri;
+            }
+          }
+        }
+        std::vector<uint8_t> block;
+        auto push_u32 = [&](uint32_t v) {
+          for (int b = 0; b < 4; ++b) block.push_back(static_cast<uint8_t>((v >> (8 * b)) & 0xFF));
+        };
+        if (row_idx < new_rt_entries.size()) {
+          const uint32_t old_rva = new_rt_entries[row_idx][2];
+          if (old_rva < karyo_rva_base || old_rva - karyo_rva_base + 4 > karyo_buf.size()) {
+            throw std::runtime_error("PEPatcher: generated function UNWIND_INFO lies outside .karyo");
+          }
+          const size_t old_off = old_rva - karyo_rva_base;
+          const uint8_t b0 = karyo_buf[old_off];
+          if ((b0 & 7) != 1) throw std::runtime_error("PEPatcher: unsupported generated UNWIND_INFO version");
+          const uint8_t new_flags = static_cast<uint8_t>((b0 >> 3) | 1u);  // UNW_FLAG_EHANDLER
+          if (new_flags > 7) throw std::runtime_error("PEPatcher: UNWIND_INFO flags overflow");
+          const uint8_t count = karyo_buf[old_off + 2];
+          const size_t code_bytes_n = 4 * ((static_cast<size_t>(count) + 1) / 2);
+          if (old_off + 4 + code_bytes_n > karyo_buf.size()) {
+            throw std::runtime_error("PEPatcher: truncated generated UNWIND_INFO");
+          }
+          block.push_back(static_cast<uint8_t>((new_flags << 3) | 1u));
+          block.push_back(karyo_buf[old_off + 1]);
+          block.push_back(count);
+          block.push_back(karyo_buf[old_off + 3]);
+          block.insert(block.end(), karyo_buf.begin() + old_off + 4, karyo_buf.begin() + old_off + 4 + code_bytes_n);
+        } else {
+          block = {0x09, 0, 0, 0};  // v1, UNW_FLAG_EHANDLER, no unwind codes
+          new_rt_entries.push_back({fn_rva, fn_end_rva, 0});
+          row_idx = new_rt_entries.size() - 1;
+        }
+        push_u32(va_to_rva(seh.handler_va, "handler"));
+        push_u32(static_cast<uint32_t>(seh.scopes.size()));
+        uint32_t max_end_offset = 0;
+        for (const auto& sc : seh.scopes) {
+          if (sc.end_offset <= sc.begin_offset) {
+            throw std::runtime_error("PEPatcher: SEH scope end must exceed begin");
+          }
+          max_end_offset = std::max(max_end_offset, sc.end_offset);
+          push_u32(fn_rva + sc.begin_offset);
+          push_u32(fn_rva + sc.end_offset);
+          if (sc.jump_target_va == 0) {
+            if (sc.finally_va == 0) throw std::runtime_error("PEPatcher: SEH finally scope requires finally_va");
+            push_u32(va_to_rva(sc.finally_va, "finally"));
+            push_u32(0);
+          } else {
+            push_u32(sc.filter_va == 0 ? 1u : va_to_rva(sc.filter_va, "filter"));
+            push_u32(va_to_rva(sc.jump_target_va, "jump target"));
+          }
+        }
+        if (max_end_offset > 0 && new_rt_entries[row_idx][1] < fn_rva + max_end_offset) {
+          new_rt_entries[row_idx][1] = fn_rva + max_end_offset;
+        }
+        const size_t new_off = align_up(karyo_buf.size(), 4);
+        karyo_buf.resize(new_off, 0x00);
+        karyo_buf.insert(karyo_buf.end(), block.begin(), block.end());
+        new_rt_entries[row_idx][2] = karyo_rva_base + static_cast<uint32_t>(new_off);
       }
     }
 
@@ -1429,6 +1518,7 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
       added_sec->sizeof_raw_data(static_cast<uint32_t>(align_up(karyo_buf.size(), 0x200)));
       added_sec->content(karyo_buf);
     }
+    stack_probe = karyo_va + stubs.chkstk;
     placed_karyo_va = karyo_va;
     placed_karyo_size = karyo_buf.size();
   }  // end if (!specs.empty())
@@ -1634,7 +1724,21 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
 
   LIEF::PE::Builder builder(*pe, bcfg);
   builder.build();
-  return {std::move(report), builder.get_build()};
+  auto bytes = builder.get_build();
+  if (arch == Arch::X86_64 && !new_rt_entries.empty()) {
+    const auto final_image = PEImage::load_bytes(bytes);
+    win64::check_directory(*final_image);
+    const auto& rows = final_image->pdata_entries();
+    for (const auto& entry : new_rt_entries) {
+      auto it = std::find_if(rows.begin(), rows.end(), [&](const auto& row) {
+        return row.start_va == image_base + entry[0] && row.end_va == image_base + entry[1] &&
+               row.unwind_va == image_base + entry[2];
+      });
+      if (it == rows.end()) throw std::runtime_error("PEPatcher: missing generated unwind entry");
+      win64::check_unwind(*final_image, *it, stack_probe);
+    }
+  }
+  return {std::move(report), std::move(bytes)};
 }
 
 PatchReport PEPatcher::patch_pe_bytes(const std::vector<uint8_t>& input_pe_bytes,

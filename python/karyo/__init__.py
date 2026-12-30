@@ -98,8 +98,18 @@ from .types import (
     loaded_pass_plugins,
     lookup_win32_api,
 )
-from . import passes, smt
-from .smt import EquivProof
+from . import passes, replay, seh, smt
+from .seh import SehScope, SehSpec
+from .pe_cleanup import PeCleanupReport, clean_pe, pe_checksum
+from .replay import (
+    CorpusReplayReport,
+    ReplayCaseResult,
+    ReplayReport,
+    replay_cases,
+    replay_corpus,
+    replay_trace,
+)
+from .smt import EquivProof, Witness
 
 __all__ = [
     "BasicBlock",
@@ -160,14 +170,20 @@ __all__ = [
     "OverlayMap",
     "PassPluginInfo",
     "PatchedFunctionRecord",
+    "PeCleanupReport",
     "PatchReport",
     "PDataCalleeInfo",
     "PDataEntry",
     "Project",
     "ResidualLoadExample",
+    "ReplayCaseResult",
+    "CorpusReplayReport",
+    "ReplayReport",
     "ResidualLoadGroup",
     "ResidualLoadReport",
     "ShiftSample",
+    "SehScope",
+    "SehSpec",
     "StateExpr",
     "StaticCallGraph",
     "TaintedBranchSite",
@@ -186,9 +202,11 @@ __all__ = [
     "WalkExternalCallSummary",
     "WalkHotVa",
     "WalkLoopHeaderInfo",
+    "Witness",
     "Win32ApiSig",
     "cobra_simplify",
     "create",
+    "clean_pe",
     "from_raw_code",
     "load_pass_plugin",
     "loaded_pass_plugins",
@@ -197,6 +215,11 @@ __all__ = [
     "module_from_ir",
     "open",
     "passes",
+    "pe_checksum",
+    "replay",
+    "replay_cases",
+    "replay_corpus",
+    "replay_trace",
     "smt",
     "trace_event_bit",
 ]

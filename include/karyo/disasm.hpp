@@ -32,6 +32,12 @@ class Disassembler {
   CFG build_cfg(const OverlayMap& mem, VA entry_va, const std::unordered_map<VA, std::vector<VA>>& extra_edges = {},
                 size_t max_blocks = 4096) const;
 
+  /// Builds a basic-block CFG directly from a concrete execution trace (executed PCs), splitting only at
+  /// instructions observed in the trace and keeping observed successor edges. No static CFG exploration
+  /// beyond the trace is performed.
+  CFG build_trace_cfg(const OverlayMap& mem, const std::vector<VA>& executed_pcs,
+                      const std::unordered_map<VA, std::vector<VA>>& extra_edges = {}, size_t max_blocks = 4096) const;
+
   /// Discovers functions from entry point, exports, .pdata, and direct call targets.
   std::vector<FunctionInfo> discover_functions(const PEImage& image, const OverlayMap& mem) const;
 

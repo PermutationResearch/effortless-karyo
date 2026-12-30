@@ -83,6 +83,7 @@ add_library(karyo_base STATIC
   src/overlay.cpp
   src/pe_image.cpp
   src/abi_spec.cpp
+  src/win64_unwind.cpp
   src/coff_symbols.cpp
   src/win32_abi_db.cpp
   src/disasm.cpp
@@ -134,6 +135,7 @@ add_library(karyo_smt STATIC
   src/smt/concrete_eval.cpp
   src/smt/translator.cpp
   src/smt/verify_equiv.cpp
+  src/smt/witness.cpp
   src/smt/opaque_predicates.cpp
   src/smt/branch_comparisons.cpp
   src/smt/indirect_branches.cpp
@@ -228,6 +230,11 @@ target_link_libraries(karyo_workspace
     SQLite::SQLite3
     PkgConfig::ZSTD
 )
+target_compile_definitions(karyo_workspace PRIVATE
+  KARYO_VERSION="${PROJECT_VERSION}"
+  KARYO_LLVM_VERSION="${LLVM_PACKAGE_VERSION}"
+  KARYO_BITWUZLA_VERSION="${BITWUZLA_VERSION}"
+)
 karyo_configure_lib(karyo_workspace)
 
 add_library(karyo_concolic STATIC
@@ -280,6 +287,7 @@ karyo_configure_lib(karyo_trace_lifter)
 
 add_library(karyo_project STATIC
   src/project.cpp
+  src/promotion.cpp
 )
 target_link_libraries(karyo_project
   PUBLIC

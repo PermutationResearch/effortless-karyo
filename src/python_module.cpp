@@ -20,6 +20,8 @@
 #include <karyo/trace_lifter.hpp>
 #include <karyo/win32_abi_db.hpp>
 
+#include "python_bind_helpers.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -34,6 +36,8 @@
 #include <vector>
 
 namespace nb = nanobind;
+using karyo::pybind_detail::cast_or_type_error;
+using karyo::pybind_detail::py_to_va;
 
 namespace {
 
@@ -269,20 +273,6 @@ nb::list vec_str_lossy_to_list(const std::vector<std::string>& v) {
   for (const auto& s : v)
     lst.append(py_str_lossy(s));
   return lst;
-}
-
-template <typename T>
-T cast_or_type_error(nb::handle obj, const char* what) {
-  try {
-    return nb::cast<T>(obj);
-  } catch (const nb::cast_error&) {
-    throw nb::type_error(what);
-  }
-}
-
-karyo::VA py_to_va(nb::handle obj, const char* what = "Expected integer VA") {
-  if (PyBool_Check(obj.ptr())) throw nb::type_error(what);
-  return cast_or_type_error<karyo::VA>(obj, what);
 }
 
 uint64_t py_to_const_u64_mask(nb::handle obj, const char* what) {
@@ -1347,6 +1337,7 @@ NB_MODULE(_karyo_native, m) {
       .def_ro("mem_writes", &karyo::EmulationResult::mem_writes)
       .def_ro("mem_reads", &karyo::EmulationResult::mem_reads)
       .def_ro("bp_hits", &karyo::EmulationResult::bp_hits)
+      .def_prop_ro("exceptions", &karyo::pybind_detail::emulation_exceptions_to_py)
       .def_ro("error", &karyo::EmulationResult::error)
       .def(
           "apply_snapshots",
@@ -1367,6 +1358,7 @@ NB_MODULE(_karyo_native, m) {
       .def_ro("patched_halted", &karyo::VectorDiffResult::patched_halted)
       .def_ro("orig_insns", &karyo::VectorDiffResult::orig_insns)
       .def_ro("patched_insns", &karyo::VectorDiffResult::patched_insns)
+      .def_ro("new_instructions", &karyo::VectorDiffResult::new_instructions)
       .def_ro("reason", &karyo::VectorDiffResult::reason)
       .def("to_dict", [](const karyo::VectorDiffResult& v) {
         nb::dict d;
@@ -1378,6 +1370,7 @@ NB_MODULE(_karyo_native, m) {
         d["patched_halted"] = v.patched_halted;
         d["orig_insns"] = v.orig_insns;
         d["patched_insns"] = v.patched_insns;
+        d["new_instructions"] = v.new_instructions;
         d["reason"] = v.reason;
         return d;
       });
@@ -1387,6 +1380,16 @@ NB_MODULE(_karyo_native, m) {
       .def_ro("vectors_tested", &karyo::DifferentialTestResult::vectors_tested)
       .def_ro("total_insns_a", &karyo::DifferentialTestResult::total_insns_a)
       .def_ro("total_insns_b", &karyo::DifferentialTestResult::total_insns_b)
+      .def_ro("instructions_total", &karyo::DifferentialTestResult::instructions_total)
+      .def_ro("instructions_covered", &karyo::DifferentialTestResult::instructions_covered)
+      .def_ro("fully_covered", &karyo::DifferentialTestResult::fully_covered)
+      .def_ro("trace_truncated", &karyo::DifferentialTestResult::trace_truncated)
+      .def_prop_ro("coverage_percent", [](const karyo::DifferentialTestResult& r) {
+        return r.instructions_total != 0
+                   ? 100.0 * static_cast<double>(r.instructions_covered) /
+                         static_cast<double>(r.instructions_total)
+                   : 0.0;
+      })
       .def_ro("failing_input", &karyo::DifferentialTestResult::failing_input)
       .def_ro("expected_ret", &karyo::DifferentialTestResult::expected_ret)
       .def_ro("actual_ret", &karyo::DifferentialTestResult::actual_ret)
@@ -1401,6 +1404,15 @@ NB_MODULE(_karyo_native, m) {
         d["vectors_tested"] = r.vectors_tested;
         d["total_insns_a"] = r.total_insns_a;
         d["total_insns_b"] = r.total_insns_b;
+        d["instructions_total"] = r.instructions_total;
+        d["instructions_covered"] = r.instructions_covered;
+        d["fully_covered"] = r.fully_covered;
+        d["trace_truncated"] = r.trace_truncated;
+        d["coverage_percent"] =
+            r.instructions_total != 0
+                ? 100.0 * static_cast<double>(r.instructions_covered) /
+                      static_cast<double>(r.instructions_total)
+                : 0.0;
         d["speedup_ratio"] = round_to(
             static_cast<double>(r.total_insns_a) / static_cast<double>(std::max<uint64_t>(1, r.total_insns_b)), 100.0);
         d["failing_input"] = std::move(fin);
@@ -1454,6 +1466,22 @@ NB_MODULE(_karyo_native, m) {
         d["equivalent"] = r.equivalent;
         d["fuzz_passed"] = r.fuzz_passed;
         d["counterexample"] = std::move(ce);
+        d["reason"] = r.reason;
+        return d;
+      });
+
+  nb::class_<karyo::WitnessResult>(m, "Witness")
+      .def_ro("satisfiable", &karyo::WitnessResult::satisfiable)
+      .def_ro("status", &karyo::WitnessResult::status)
+      .def_ro("values", &karyo::WitnessResult::values)
+      .def_ro("reason", &karyo::WitnessResult::reason)
+      .def("to_dict", [](const karyo::WitnessResult& r) {
+        nb::dict vals;
+        for (const auto& [k, v] : r.values) vals[nb::str(k.c_str())] = hex_str(v);
+        nb::dict d;
+        d["satisfiable"] = r.satisfiable;
+        d["status"] = r.status;
+        d["values"] = std::move(vals);
         d["reason"] = r.reason;
         return d;
       });
@@ -2959,6 +2987,39 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("va"), nb::arg("overlay").none() = nullptr, nb::arg("extra_edges") = std::nullopt,
           nb::arg("max_blocks") = 4096)
       .def(
+          "build_trace_cfg",
+          [](karyo::Project& p, const std::vector<karyo::VA>& executed_pcs, const karyo::OverlayMap* ov,
+             std::optional<std::unordered_map<karyo::VA, std::vector<karyo::VA>>> extra_edges, size_t max_blocks) {
+            const auto& mem = ov ? *ov : p.image().base_overlay();
+            return p.disasm().build_trace_cfg(
+                mem, executed_pcs,
+                extra_edges.value_or(std::unordered_map<karyo::VA, std::vector<karyo::VA>>{}), max_blocks);
+          },
+          nb::arg("executed_pcs"), nb::arg("overlay").none() = nullptr, nb::arg("extra_edges") = std::nullopt,
+          nb::arg("max_blocks") = 4096)
+      .def(
+          "lift_trace_function",
+          [](karyo::Project& p, karyo::VA va, const std::vector<karyo::VA>& executed_pcs,
+             const karyo::OverlayMap* ov, bool elim_dead_flags, bool promote_regs, bool fold_overlay,
+             bool raw_state_abi, std::string opt_pipe,
+             std::optional<std::unordered_map<karyo::VA, std::vector<karyo::VA>>> extra_edges, size_t max_blocks) {
+            karyo::LiftOptions opts;
+            opts.eliminate_dead_flags = elim_dead_flags;
+            opts.promote_registers = promote_regs;
+            opts.fold_overlay_constants = fold_overlay;
+            opts.raw_state_abi = raw_state_abi;
+            opts.opt_pipeline = std::move(opt_pipe);
+            auto edges = extra_edges.value_or(std::unordered_map<karyo::VA, std::vector<karyo::VA>>{});
+            nb::gil_scoped_release rel;
+            return std::shared_ptr<karyo::LiftedModule>(
+                p.lift_trace_function(va, executed_pcs, ov, opts, edges, max_blocks));
+          },
+          nb::arg("va"), nb::arg("executed_pcs"), nb::arg("overlay").none() = nullptr,
+          nb::arg("eliminate_dead_flags") = true, nb::arg("promote_registers") = true,
+          nb::arg("fold_overlay") = true, nb::arg("raw_state_abi") = false,
+          nb::arg("opt_pipeline") = karyo::LiftOptions{}.opt_pipeline, nb::arg("extra_edges") = std::nullopt,
+          nb::arg("max_blocks") = 4096)
+      .def(
           "lift_function",
           [](karyo::Project& p, karyo::VA va, const karyo::OverlayMap* ov, bool elim_dead_flags, bool promote_regs,
              bool fold_overlay, bool raw_state_abi, std::string opt_pipe,
@@ -3015,7 +3076,7 @@ NB_MODULE(_karyo_native, m) {
              std::optional<std::vector<karyo::VA>> watch_pcs, size_t max_bp_hits, bool capture_write_regs,
              nb::object input_case_obj, nb::object cpuid, nb::object protect_ranges,
              std::optional<std::vector<std::pair<karyo::VA, size_t>>> watch_read_ranges, size_t max_read_events,
-             bool capture_read_regs, bool fast_forward, nb::object break_on_pc_hits) {
+             bool capture_read_regs, bool fast_forward, nb::object break_on_pc_hits, bool dispatch_exceptions) {
             karyo::EmulationOptions opts;
             opts.initial_regs = parse_reg_map(regs);
             opts.stop_va = stop_va;
@@ -3038,6 +3099,7 @@ NB_MODULE(_karyo_native, m) {
             opts.max_bp_hits = max_bp_hits;
             opts.capture_write_regs = capture_write_regs;
             opts.capture_read_regs = capture_read_regs;
+            opts.dispatch_exceptions = dispatch_exceptions;
             opts.cpuid = parse_cpuid_map(cpuid, "cpuid");
             opts.protect_ranges = parse_protect_ranges(protect_ranges);
             std::optional<karyo::EmulationInputCase> ic;
@@ -3055,7 +3117,7 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("input_case") = nb::none(), nb::arg("cpuid") = nb::none(), nb::arg("protect_ranges") = nb::none(),
           nb::arg("watch_read_ranges") = std::nullopt, nb::arg("max_read_events") = 4096,
           nb::arg("capture_read_regs") = false, nb::arg("fast_forward") = false,
-          nb::arg("break_on_pc_hits") = nb::none())
+          nb::arg("break_on_pc_hits") = nb::none(), nb::arg("dispatch_exceptions") = true)
       .def(
           "capture_trace_snapshot",
           [](const karyo::Project& p, karyo::VA va, const karyo::OverlayMap* ov, nb::object regs,
@@ -3276,7 +3338,7 @@ NB_MODULE(_karyo_native, m) {
              std::optional<std::vector<std::pair<karyo::VA, size_t>>> wipe_ranges,
              std::optional<std::unordered_map<std::string, karyo::VA>> extra_symbols,
              std::optional<std::map<std::string, std::vector<std::string>>> add_imports, nb::object raw_patches_obj,
-             std::optional<std::unordered_map<karyo::VA, std::string>> import_rewrites) {
+             std::optional<std::unordered_map<karyo::VA, std::string>> import_rewrites, nb::object seh_obj) {
             karyo::PatchExtras extras;
             if (add_imports) extras.add_imports = std::move(*add_imports);
             if (!raw_patches_obj.is_none()) {
@@ -3287,6 +3349,7 @@ NB_MODULE(_karyo_native, m) {
               }
             }
             if (import_rewrites) extras.import_rewrites = std::move(*import_rewrites);
+            extras.seh = karyo::pybind_detail::parse_patch_seh_specs(seh_obj);
             auto wipes = wipe_ranges.value_or(std::vector<std::pair<karyo::VA, size_t>>{});
             auto syms = extra_symbols.value_or(std::unordered_map<std::string, karyo::VA>{});
             nb::gil_scoped_release rel;
@@ -3295,7 +3358,7 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("output_path"), nb::arg("function_vas"), nb::arg("use_raw_state_shim") = false,
           nb::arg("wipe_ranges") = std::nullopt, nb::arg("extra_symbols") = std::nullopt,
           nb::arg("add_imports") = std::nullopt, nb::arg("raw_patches") = nb::none(),
-          nb::arg("import_rewrites") = std::nullopt)
+          nb::arg("import_rewrites") = std::nullopt, nb::arg("seh") = nb::none())
       // Workspace & Experiments
       .def_prop_ro("current_branch", [](karyo::Project& p) { return py_str_lossy(p.workspace().current_branch()); })
       .def_prop_ro("head_commit", [](karyo::Project& p) { return py_str_lossy(p.workspace().head_commit()); })
@@ -3325,11 +3388,12 @@ NB_MODULE(_karyo_native, m) {
       .def("begin_experiment", [](karyo::Project& p, const std::string& name) { return p.workspace().begin_experiment(name); },
            nb::arg("name"))
       .def(
-          "commit_experiment",
-          [](karyo::Project& p, const std::string& msg, const std::string& metrics_json) {
-            return p.workspace().commit_experiment(msg, metrics_json);
-          },
-          nb::arg("message") = "", nb::arg("metrics_json") = "{}")
+          "prove_staged",
+          [](karyo::Project& p, karyo::VA va, uint32_t limit) { return p.prove_staged(va, limit); },
+          nb::arg("va"), nb::arg("max_loop_iters") = 4)
+      .def("commit_experiment", [](karyo::Project& p, const std::string& msg, const std::string& metrics) {
+        return p.workspace().commit_experiment(msg, metrics);
+      }, nb::arg("message") = "", nb::arg("metrics_json") = "{}")
       .def("rollback_experiment", [](karyo::Project& p) { p.workspace().rollback_experiment(); })
       .def("checkout", [](karyo::Project& p, const std::string& ref) { p.workspace().checkout(ref); }, nb::arg("ref"))
       .def(
@@ -3390,6 +3454,36 @@ NB_MODULE(_karyo_native, m) {
       },
       nb::arg("mod_a"), nb::arg("mod_b"), nb::arg("overlay").none() = nullptr, nb::arg("fuzz_rounds") = 64,
       nb::arg("timeout_ms") = 5000, nb::arg("max_loop_iters") = 4);
+
+  m.def(
+      "smt_solve_branch",
+      [](const karyo::LiftedModule& mod, const std::string& block, bool take_true, const karyo::OverlayMap* ov,
+         uint32_t timeout_ms, uint32_t max_loop_iters) {
+        nb::gil_scoped_release rel;
+        return karyo::SmtEngine::solve_branch(mod, block, take_true, ov, timeout_ms, max_loop_iters);
+      },
+      nb::arg("module"), nb::arg("block"), nb::arg("take_true") = true, nb::arg("overlay").none() = nullptr,
+      nb::arg("timeout_ms") = 1000, nb::arg("max_loop_iters") = 4);
+
+  m.def(
+      "smt_solve_reach",
+      [](const karyo::LiftedModule& mod, const std::string& block, const karyo::OverlayMap* ov, uint32_t timeout_ms,
+         uint32_t max_loop_iters) {
+        nb::gil_scoped_release rel;
+        return karyo::SmtEngine::solve_reach(mod, block, ov, timeout_ms, max_loop_iters);
+      },
+      nb::arg("module"), nb::arg("block"), nb::arg("overlay").none() = nullptr, nb::arg("timeout_ms") = 1000,
+      nb::arg("max_loop_iters") = 4);
+
+  m.def(
+      "smt_solve_return",
+      [](const karyo::LiftedModule& mod, uint64_t value, const karyo::OverlayMap* ov, uint32_t timeout_ms,
+         uint32_t max_loop_iters) {
+        nb::gil_scoped_release rel;
+        return karyo::SmtEngine::solve_return(mod, value, ov, timeout_ms, max_loop_iters);
+      },
+      nb::arg("module"), nb::arg("value"), nb::arg("overlay").none() = nullptr, nb::arg("timeout_ms") = 1000,
+      nb::arg("max_loop_iters") = 4);
 
   m.def("lookup_win32_api", [](const std::string& name) { return karyo::lookup_win32_api(name); }, nb::arg("name"));
   m.def("win32_abi_db_size", &karyo::win32_abi_db_size);

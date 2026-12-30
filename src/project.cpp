@@ -170,11 +170,13 @@ std::unique_ptr<Project> Project::open(const std::string& workspace_dir) {
     proj->image_ = PEImage::from_raw_code(proj->workspace_->arch(), proj->workspace_->image_base(),
                                           proj->workspace_->entry_point(), *raw_code, "<raw>");
     const std::string expected_sha = proj->workspace_->binary_sha256();
-    if (!expected_sha.empty() && proj->image_->sha256() != expected_sha) {
+    if (proj->image_->sha256() != expected_sha) {
       throw std::runtime_error("Cannot reopen raw-code workspace: raw code sha256 mismatch in " + workspace_dir);
     }
   } else {
     proj->image_ = PEImage::load_file(bin_path);
+    if (proj->image_->sha256() != proj->workspace_->binary_sha256())
+      throw std::runtime_error("Cannot reopen workspace: input hash mismatch");
   }
   proj->disasm_ = std::make_unique<Disassembler>(proj->image_->arch());
   proj->lifter_ = std::make_unique<LLVMLifter>(proj->image_->arch());
@@ -265,8 +267,31 @@ CFG Project::build_cfg(VA va, const OverlayMap* overlay, const std::unordered_ma
   const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
   return disasm_->build_cfg(mem, va, extra_edges, max_blocks);
 }
+std::unique_ptr<LiftedModule> Project::lift_trace_function(
+    VA va, const std::vector<VA>& executed_pcs, const OverlayMap* overlay, const LiftOptions& opts,
+    const std::unordered_map<VA, std::vector<VA>>& extra_edges, size_t max_blocks) {
+  const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
+  CFG cfg = disasm_->build_trace_cfg(mem, executed_pcs, extra_edges, max_blocks);
+  if (cfg.blocks.empty()) throw std::runtime_error("lift_trace_function: empty trace or unmapped PCs");
+  auto fi = workspace_->get_function(va);
+  std::string name;
+  if (fi) {
+    name = fi->name;
+  } else {
+    std::ostringstream oss;
+    oss << "sub_" << std::hex << va;
+    name = oss.str();
+  }
+  LiftOptions full_opts = opts;
+  populate_iat_bindings(*image_, full_opts);
+  if (full_opts.image_end <= full_opts.image_base) {
+    full_opts.image_base = image_->image_base();
+    full_opts.image_end = image_->image_end();
+  }
+  return lifter_->lift_cfg(cfg, mem, name, full_opts);
+}
 
-std::unique_ptr<LiftedModule> Project::lift_function(VA va, const OverlayMap* overlay, const LiftOptions& opts,
+std::unique_ptr<LiftedModule> Project::build_lift(VA va, const OverlayMap* overlay, const LiftOptions& opts,
                                                      const std::unordered_map<VA, std::vector<VA>>& extra_edges,
                                                      size_t max_blocks) {
   const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
@@ -289,8 +314,44 @@ std::unique_ptr<LiftedModule> Project::lift_function(VA va, const OverlayMap* ov
   if (!full_opts.reloc_image) {
     full_opts.reloc_image = image_.get();
   }
-  auto mod = lifter_->lift_cfg(cfg, mem, name, full_opts);
-  workspace_->save_function_ir(va, mod->to_bitcode(), mod->metrics());
+  return lifter_->lift_cfg(cfg, mem, name, full_opts);
+}
+
+// Construct the reference without saving it over the candidate. No experiment options,
+// injected control-flow edges, user overlay or optimized candidate pass list are inherited.
+std::vector<uint8_t> Project::original_bitcode(VA va, const LiftedModule& candidate) {
+  if (!image_->is_executable(va) || image_->sha256() != workspace_->binary_sha256())
+    throw std::runtime_error("Cannot establish an original lift for this input");
+  LiftOptions defaults;
+  const auto* fn = find_primary_defined_fn(candidate);
+  defaults.raw_state_abi = fn && fn->hasFnAttribute(intrinsics::kAttrRawStateAbi);
+  auto reference = build_lift(va, nullptr, defaults, {}, 4096);
+  if (!reference->verify()) throw std::runtime_error("Invalid original lift");
+  return reference->to_bitcode();
+}
+
+std::unique_ptr<LiftedModule> Project::lift_function(VA va, const OverlayMap* overlay, const LiftOptions& opts,
+                                                     const std::unordered_map<VA, std::vector<VA>>& extra_edges,
+                                                     size_t max_blocks) {
+  auto mod = build_lift(va, overlay, opts, extra_edges, max_blocks);
+  const auto bytes = mod->to_bitcode();
+  workspace_->save_function_ir(va, bytes, mod->metrics());
+
+  // Only the project's own lift of the original image can establish a reference.
+  // The two ABI representations use identical default settings apart from raw_state_abi.
+  const LiftOptions defaults;
+  const bool original = !overlay && extra_edges.empty() && max_blocks == 4096 &&
+      opts.eliminate_dead_flags == defaults.eliminate_dead_flags &&
+      opts.promote_registers == defaults.promote_registers &&
+      opts.fold_overlay_constants == defaults.fold_overlay_constants &&
+      opts.model_stack_probes == defaults.model_stack_probes &&
+      opts.emit_indirect_fallback_intrinsic == defaults.emit_indirect_fallback_intrinsic &&
+      opts.opt_pipeline == defaults.opt_pipeline && opts.noop_vas.empty() && opts.synth_imports.empty() &&
+      opts.iat_imports.empty() && !opts.image_base && !opts.image_end;
+  if (original && image_->is_executable(va) && image_->sha256() == workspace_->binary_sha256() &&
+      !workspace_->load_function_ir(va, "HEAD") && mod->verify()) {
+    workspace_->record_decision(va, workspace_->head_commit(), {}, bytes, Workspace::Decision::Original);
+  }
   if (overlay) {
     workspace_->save_function_overlay(va, *overlay);
   }
@@ -784,8 +845,21 @@ DifferentialTestResult Project::verify_by_emulation(VA va, const std::vector<Emu
     }
   }
 
-  return MicroEmulator::verify_by_emulation(*image_, va, *patched_img, va, effective_cases, ov_a ? &*ov_a : nullptr,
-                                            ov_b ? &*ov_b : nullptr, stub_iat, max_insns, cpuid);
+  std::unordered_set<VA> function_instructions;
+  const OverlayMap& coverage_mem = overlay != nullptr ? *overlay : image_->base_overlay();
+  const CFG coverage_cfg = disasm_->build_cfg(coverage_mem, va);
+  for (const auto& [_, bb] : coverage_cfg.blocks) {
+    for (const auto& insn : bb.instructions) {
+      function_instructions.insert(insn.va);
+    }
+  }
+  const bool coverage_exact = !coverage_cfg.truncated && !coverage_cfg.budget_truncated &&
+                              coverage_cfg.unresolved_indirect_blocks.empty();
+  auto result = MicroEmulator::verify_by_emulation(*image_, va, *patched_img, va, effective_cases,
+                                                   ov_a ? &*ov_a : nullptr, ov_b ? &*ov_b : nullptr, stub_iat,
+                                                   max_insns, cpuid, &function_instructions);
+  if (!coverage_exact) result.fully_covered = false;
+  return result;
 }
 
 std::unordered_map<VA, CallEffect> Project::iat_callee_effects(const std::unordered_map<std::string, int>& arities,
@@ -1193,7 +1267,14 @@ PatchReport Project::patch_binary(const std::string& output_pe_path, const std::
     specs.push_back(std::move(ps));
   }
 
-  return PEPatcher::patch_pe_file(image_->path(), specs, output_pe_path, extra_symbols, wipe_ranges, extras);
+  auto report = PEPatcher::patch_pe_file(image_->path(), specs, output_pe_path, extra_symbols, wipe_ranges, extras);
+  std::vector<std::pair<VA, uint32_t>> patch_sizes;
+  patch_sizes.reserve(report.functions.size());
+  for (const auto& fn : report.functions) {
+    patch_sizes.emplace_back(fn.original_va, fn.code_size);
+  }
+  workspace_->record_patch_metrics(patch_sizes, report.karyo_section_size);
+  return report;
 }
 
 }  // namespace karyo

@@ -31,6 +31,8 @@ from pathlib import Path
 import karyo
 import karyo.smt as karyo_smt
 
+from promotion_checks import assert_rejected
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEVIRT_SCRIPT = REPO_ROOT / "examples" / "vm_e" / "devirtualize.py"
 
@@ -1185,13 +1187,15 @@ def test_vmp39_devirtualizer_preserves_clean_loop(tmp_path: Path) -> None:
             ov.add_const(va, chunk)
 
     devirt = _load_vmp39_devirtualizer()
-    res = devirt.devirtualize_function(
-        proj,
-        ENTRY_VA,
-        internal_ranges=[VMP_RANGE],
-        native_ranges=[NATIVE_RANGE],
-        overlay=ov,
+    cfg = devirt.build_concolic_config(
+        proj, ENTRY_VA, internal_ranges=[VMP_RANGE], native_ranges=[NATIVE_RANGE]
     )
+    with proj.experiment("devirt_vm_e") as exp:
+        res = proj.explore_concolic(cfg, overlay=ov)
+        assert res.ir.verify()[0]
+        assert_rejected(
+            proj, exp, "vm_e_devirt_ok", {ENTRY_VA: "unknown"}, reason="overlay change outside IR proof"
+        )
 
     # 1. Clean concolic recovery & valid IR
     assert len(res.unresolved_sites) == 0, f"Unexpected unresolved sites: {res.unresolved_sites}"

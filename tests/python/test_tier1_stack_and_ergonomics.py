@@ -16,6 +16,8 @@ import pytest
 import karyo
 from karyo import passes
 
+from promotion_checks import assert_rejected
+
 STACK_BASE_64 = 0x5000000F0000
 STACK_TOP_64 = 0x500000100000
 STACK_SZ_64 = 0x10008  # 65544
@@ -139,9 +141,9 @@ def test_win64_num_args_entry_trimming_and_emulation_equivalence(tmp_path: Path)
     with proj0.experiment("e0") as exp:
         fn0 = proj0.add_function(0x140001000)
         fn0.replace_ir(res0.ir)
-        exp.commit("ok")
-    eq0 = fn0.verify_by_emulation(inputs=[karyo.InputCase(args=[])])
-    assert eq0.passed, eq0.to_dict()
+        eq0 = fn0.verify_by_emulation(inputs=[karyo.InputCase(args=[])])
+        assert eq0.passed, eq0.to_dict()
+        assert_rejected(proj0, exp, "ok", {0x140001000: "unknown"})
 
     # 2. `num_args = 2`: `lea rax, [rcx + rdx*2]; ret` -> `(i64 %rcx, i64 %rdx)`
     code2 = b"\x48\x8D\x04\x51\xC3"
@@ -153,14 +155,13 @@ def test_win64_num_args_entry_trimming_and_emulation_equivalence(tmp_path: Path)
     with proj2.experiment("e2") as exp:
         fn2 = proj2.add_function(0x140001000)
         fn2.replace_ir(res2.ir)
-        exp.commit("ok")
-    eq2 = fn2.verify_by_emulation(
-        inputs=[
-            karyo.InputCase(args=[10, 5]),
-            karyo.InputCase(args=[0xFFFFFFFF, 1]),
-            karyo.InputCase(args=[0, 0]),
-        ]
-    )
+        eq2 = fn2.verify_by_emulation(
+            inputs=[
+                karyo.InputCase(args=[10, 5]),
+                karyo.InputCase(args=[0xFFFFFFFF, 1]),
+                karyo.InputCase(args=[0, 0]),
+            ]
+        )
     assert eq2.passed, eq2.to_dict()
 
     # 3. `num_args = 4` (default) keeps 4-arg signature

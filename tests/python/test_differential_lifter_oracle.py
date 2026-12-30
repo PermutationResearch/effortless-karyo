@@ -11,6 +11,8 @@ import pytest
 import karyo
 from karyo import InputCase
 
+from promotion_checks import assert_rejected
+
 
 def _build_minimal_pe64(text_code: bytes) -> bytes:
     """Build a minimal valid 64-bit Windows PE image with a single .text section at RVA 0x1000."""
@@ -129,4 +131,7 @@ def test_differential_lifter_oracle_x64(tmp_path: Path, name: str, code: bytes) 
         assert ok, err
         eq = exp.verify_by_emulation(fn, inputs=inputs)
         assert eq.passed, f"Differential oracle mismatch for {name}: {eq.reason}"
-        exp.commit("verified")
+        if name in {"oversized_8bit_and_16bit_shifts", "stack_spill_imul_and_mba_identity"}:
+            assert_rejected(proj, exp, "verified", {0x140001000: "unknown"})
+        else:
+            exp.commit("verified")

@@ -9,6 +9,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/ConstantRange.h>
@@ -24,6 +25,7 @@
 #include <llvm/IR/Operator.h>
 
 #include <algorithm>
+#include <map>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -841,6 +843,204 @@ std::optional<DynGepInfo> extract_single_dyn_gep_from_alloca(llvm::GetElementPtr
   return DynGepInfo{dyn_idx, dyn_scale, *base_off + const_off};
 }
 
+struct FrameSlotValue {
+  llvm::Value* value = nullptr;
+  uint32_t size = 0;
+};
+
+using FrameSlotState = std::map<uint64_t, FrameSlotValue>;
+
+bool same_frame_state(const FrameSlotState& a, const FrameSlotState& b) {
+  if (a.size() != b.size()) return false;
+  for (auto ia = a.begin(), ib = b.begin(); ia != a.end(); ++ia, ++ib) {
+    if (ia->first != ib->first || ia->second.value != ib->second.value || ia->second.size != ib->second.size) {
+      return false;
+    }
+  }
+  return true;
+}
+
+FrameSlotState intersect_frame_states(const FrameSlotState& a, const FrameSlotState& b) {
+  FrameSlotState out;
+  for (const auto& [off, sv] : a) {
+    if (auto it = b.find(off); it != b.end() && it->second.value == sv.value && it->second.size == sv.size) {
+      out.emplace(off, sv);
+    }
+  }
+  return out;
+}
+
+void apply_frame_store(FrameSlotState& state, uint64_t off, llvm::Value* value, uint32_t size, uint64_t alloc_sz) {
+  if (size == 0 || off >= alloc_sz || !value) return;
+  const uint64_t end = off + size;
+  for (auto it = state.begin(); it != state.end();) {
+    const uint64_t existing_end = it->first + it->second.size;
+    if (it->first < end && off < existing_end) {
+      it = state.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  state[off] = FrameSlotValue{value, size};
+}
+
+uint32_t forward_frame_slot_loads(llvm::Function& fn, llvm::AllocaInst* frame_alloca, const llvm::DataLayout& dl,
+                                  uint32_t ptr_bits) {
+  if (!frame_alloca || fn.isDeclaration() || fn.empty()) return 0;
+  const uint64_t alloc_sz = get_alloca_byte_size(frame_alloca, dl);
+  if (alloc_sz == 0) return 0;
+
+  auto frame_offset = [&](llvm::Value* ptr) -> std::optional<uint64_t> {
+    if (!ptr) return std::nullopt;
+    if (ptr->stripPointerCasts() == frame_alloca) return uint64_t{0};
+    const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ptr);
+    if (!gep || gep->getPointerOperand()->stripPointerCasts() != frame_alloca) return std::nullopt;
+    auto ap = extract_const_gep_offset(gep, dl, ptr_bits);
+    if (!ap || ap->getBitWidth() > 64) return std::nullopt;
+    const uint64_t off = ap->getZExtValue();
+    if (off >= alloc_sz) return std::nullopt;
+    return off;
+  };
+  auto access_size = [&](llvm::Type* ty) -> uint32_t {
+    const llvm::TypeSize sz = dl.getTypeStoreSize(ty);
+    if (sz.isScalable()) return 0;
+    const uint64_t n = sz.getFixedValue();
+    return n > 0 && n <= UINT32_MAX ? static_cast<uint32_t>(n) : 0;
+  };
+  auto transfer_block = [&](llvm::BasicBlock& bb, FrameSlotState state) -> FrameSlotState {
+    for (llvm::Instruction& I : bb) {
+      if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        if (!ld->isSimple()) state.clear();
+        continue;
+      }
+      if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        if (!st->isSimple()) {
+          state.clear();
+          continue;
+        }
+        auto off = frame_offset(st->getPointerOperand());
+        const uint32_t sz = access_size(st->getValueOperand()->getType());
+        if (!off || sz == 0) {
+          state.clear();
+          continue;
+        }
+        apply_frame_store(state, *off, st->getValueOperand(), sz, alloc_sz);
+        continue;
+      }
+      if (I.mayWriteToMemory()) state.clear();
+    }
+    return state;
+  };
+
+  llvm::SmallVector<llvm::BasicBlock*, 32> blocks;
+  for (llvm::BasicBlock* bb : llvm::ReversePostOrderTraversal<llvm::Function*>(&fn)) blocks.push_back(bb);
+  if (blocks.empty()) return 0;
+
+  std::unordered_map<llvm::BasicBlock*, FrameSlotState> in_state;
+  std::unordered_map<llvm::BasicBlock*, FrameSlotState> out_state;
+  bool converged = false;
+  for (int iter = 0; iter < 64; ++iter) {
+    bool changed = false;
+    for (llvm::BasicBlock* bb : blocks) {
+      FrameSlotState next_in;
+      if (bb != &fn.getEntryBlock()) {
+        bool any_pred = false;
+        for (llvm::BasicBlock* pred : llvm::predecessors(bb)) {
+          if (!in_state.contains(pred) && pred != &fn.getEntryBlock()) {
+            // An unreachable predecessor cannot constrain the reachable state.
+            auto out_it = out_state.find(pred);
+            if (out_it == out_state.end()) continue;
+          }
+          if (auto out_it = out_state.find(pred); out_it != out_state.end()) {
+            if (!any_pred) {
+              next_in = out_it->second;
+              any_pred = true;
+            } else {
+              next_in = intersect_frame_states(next_in, out_it->second);
+            }
+          }
+        }
+        if (!any_pred) next_in.clear();
+      }
+      auto& cur_in = in_state[bb];
+      if (!same_frame_state(cur_in, next_in)) {
+        cur_in = std::move(next_in);
+        changed = true;
+      }
+      FrameSlotState next_out = transfer_block(*bb, cur_in);
+      auto& cur_out = out_state[bb];
+      if (!same_frame_state(cur_out, next_out)) {
+        cur_out = std::move(next_out);
+        changed = true;
+      }
+    }
+    if (!changed) {
+      converged = true;
+      break;
+    }
+  }
+  if (!converged) return 0;
+
+  llvm::DenseMap<llvm::Value*, llvm::Value*> load_repl;
+  std::vector<llvm::LoadInst*> to_erase;
+  auto resolve = [&](llvm::Value* v) {
+    for (int depth = 0; depth < 64; ++depth) {
+      auto it = load_repl.find(v);
+      if (it == load_repl.end() || it->second == v) break;
+      v = it->second;
+    }
+    return v;
+  };
+
+  uint32_t forwarded = 0;
+  for (llvm::BasicBlock* bb : blocks) {
+    FrameSlotState state = in_state[bb];
+    for (llvm::Instruction& I : *bb) {
+      if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        if (!ld->isSimple()) {
+          state.clear();
+          continue;
+        }
+        auto off = frame_offset(ld->getPointerOperand());
+        const uint32_t sz = access_size(ld->getType());
+        if (!off || sz == 0) continue;
+        auto it = state.find(*off);
+        if (it == state.end() || it->second.size != sz || !it->second.value ||
+            it->second.value->getType() != ld->getType()) {
+          continue;
+        }
+        llvm::Value* rep = resolve(it->second.value);
+        if (rep == ld) continue;
+        load_repl[ld] = rep;
+        ld->replaceAllUsesWith(rep);
+        to_erase.push_back(ld);
+        ++forwarded;
+        continue;
+      }
+      if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        if (!st->isSimple()) {
+          state.clear();
+          continue;
+        }
+        auto off = frame_offset(st->getPointerOperand());
+        const uint32_t sz = access_size(st->getValueOperand()->getType());
+        if (!off || sz == 0) {
+          state.clear();
+          continue;
+        }
+        apply_frame_store(state, *off, st->getValueOperand(), sz, alloc_sz);
+        continue;
+      }
+      if (I.mayWriteToMemory()) state.clear();
+    }
+  }
+  for (llvm::LoadInst* ld : to_erase) {
+    ld->eraseFromParent();
+  }
+  return forwarded;
+}
+
+
 uint32_t fold_aligned_frame_base_ands(llvm::Function& fn, llvm::AllocaInst* frame_alloca, const llvm::DataLayout& dl,
                                       uint32_t ptr_bits, const llvm::DominatorTree& dt,
                                       const std::function<llvm::Value*()>& get_frame_base_int) {
@@ -1616,6 +1816,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
         const uint64_t guarded_frame_sz = (meta_frame_sz > 0 && alloc_sz > 0) ? std::min(alloc_sz, meta_frame_sz) : 0;
         const uint64_t gep_bound = (meta_frame_sz > 0 && alloc_sz > 0) ? std::min(alloc_sz, meta_frame_sz) : alloc_sz;
 
+        changes += forward_frame_slot_loads(*fn, frame_alloca, dl, ptr_bits);
         changes += fold_aligned_frame_base_ands(*fn, frame_alloca, dl, ptr_bits, dt, get_frame_base_int);
         {
           const TruncNuwMap trunc_nuw_by_src = collect_trunc_nuw_i1(*fn, dt);
@@ -1688,6 +1889,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
           return ai_base_inst;
         };
 
+        changes += forward_frame_slot_loads(*fn, ai, dl, ptr_bits);
         changes += fold_aligned_frame_base_ands(*fn, ai, dl, ptr_bits, dt, get_base_int_for_ai);
 
         ir::AllocaProvenanceOptions prov_opts;

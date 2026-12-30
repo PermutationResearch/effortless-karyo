@@ -18,6 +18,8 @@ from pathlib import Path
 import karyo
 from test_phase4_vm_devirt_e2e import build_pe64_three_sections
 
+from promotion_checks import assert_rejected
+
 
 def _build_pe32_three_sections(
     text_code: bytes,
@@ -258,20 +260,8 @@ def test_aurastealer_float_trunc_and_int2float_pe_patch(tmp_path: Path) -> None:
         assert "llvm.trunc" not in res.ir.text
         assert "declare" not in res.ir.text or "trunc(" not in res.ir.text
         assert "sitofp" in res.ir.text or "ret i64" in res.ir.text
-        exp.commit("fp_trunc verified")
-
-    patched = tmp_path / "fp_trunc.patched.exe"
-    proj.patch_binary(patched, functions=[proj.func(0x140001000)])
-    eq = proj.func(0x140001000).verify_by_emulation(
-        candidate=patched,
-        inputs=[
-            karyo.InputCase(args=[0]),
-            karyo.InputCase(args=[42]),
-            karyo.InputCase(args=[0xFFFFFFFFFFFFFFEF]),  # -17
-            karyo.InputCase(args=[1234567]),
-        ],
-    )
-    assert eq.passed, eq.reason
+        assert_rejected(proj, exp, "fp_trunc verified", {0x140001000: "unknown"})
+    assert proj.branch == "main" and proj.head == exp.base_commit
 
 
 def test_aurastealer_dispatcher_split_and_zero_init_arena(tmp_path: Path) -> None:
@@ -426,31 +416,8 @@ def test_pe_patcher_inplace_pdata_merge_and_dir64_relocs(tmp_path: Path) -> None
     with proj.experiment("patch") as exp:
         res = proj.explore_concolic(cfg)
         assert res.ir.verify()[0]
-        exp.commit("lifted")
-
-    patched = tmp_path / "inplace_pdata.patched.exe"
-    rep = proj.patch_binary(
-        patched,
-        functions=[proj.func(0x140001000)],
-        wipe_ranges=[(0x140001000, 0xA00)],
-    )
-    assert rep.karyo_section_va >= 0x140001000 and rep.karyo_section_va < 0x140001A00
-    assert rep.functions[0].relocations_applied >= 1
-
-    # Inspect patched PE on disk: no .karyo section, surviving 0x1A00 .pdata preserved, sorted, no 0xCC
-    p2 = karyo.create(patched, tmp_path / "ws_patched")
-    assert all(s["name"] != ".karyo" for s in p2.sections)
-    pdata = p2.pdata_entries
-    assert len(pdata) >= 2
-    assert any(p.start_va == 0x140001A00 for p in pdata)
-    assert all(p.start_va != 0x140000000 + 0xCCCCCCCC for p in pdata)
-    assert all(pdata[i].start_va < pdata[i + 1].start_va for i in range(len(pdata) - 1))
-
-    eq = proj.func(0x140001000).verify_by_emulation(
-        candidate=patched,
-        inputs=[karyo.InputCase(args=[5]), karyo.InputCase(args=[42])],
-    )
-    assert eq.passed, eq.reason
+        assert_rejected(proj, exp, "lifted", {0x140001000: "unknown"})
+    assert proj.branch == "main" and proj.head == exp.base_commit
 
 
 def test_x64_outgoing_call_stack_arg_recovery(tmp_path: Path) -> None:

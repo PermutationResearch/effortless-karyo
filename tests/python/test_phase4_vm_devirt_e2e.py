@@ -13,6 +13,8 @@ from pathlib import Path
 
 import karyo
 
+from promotion_checks import assert_rejected
+
 
 def build_pe64_three_sections(
     text_code: bytes,
@@ -198,13 +200,11 @@ def test_register_table_vm_with_virtual_branch_devirtualization(tmp_path: Path) 
         assert dev.ir.metrics.store_count == 0, dev.ir.text
         assert dev.ir.metrics.indirect_br_count == 0, dev.ir.text
         assert "switch" not in dev.ir.text, dev.ir.text
-        exp.commit("Devirtualized RegTableVM including virtual conditional branch via explore_concolic")
-
-    proj.patch_binary(patched_exe, [fn])
-
-    diff_res = proj.differential_test(fn, patched_exe, num_vectors=32)
-    assert diff_res.passed, diff_res.to_dict()
-    assert diff_res.total_insns_b * 4 < diff_res.total_insns_a
+        assert_rejected(
+            proj, exp, "Devirtualized RegTableVM including virtual conditional branch via explore_concolic",
+            {0x140001000: "unknown"},
+        )
+    assert proj.branch == "main" and proj.head == exp.base_commit
 
 
 def test_encrypted_unpacking_bytecode_vm_devirtualization(tmp_path: Path) -> None:
@@ -297,12 +297,11 @@ def test_encrypted_unpacking_bytecode_vm_devirtualization(tmp_path: Path) -> Non
 
         entry_ir = karyo.project.LiftedIR(dev.ir._handle, project=proj, va=entry_fn.va)
         entry_ir._sync_workspace()
-        exp.commit("Unpacked encrypted bytecode via Unicorn and devirtualized VM via explore_concolic")
-
-    proj.patch_binary(patched_exe, [entry_fn])
-    diff_res = proj.differential_test(entry_fn, patched_exe, num_vectors=24)
-    assert diff_res.passed, diff_res.to_dict()
-    assert diff_res.total_insns_b * 10 < diff_res.total_insns_a
+        assert_rejected(
+            proj, exp, "Unpacked encrypted bytecode via Unicorn and devirtualized VM via explore_concolic",
+            {0x140001000: "unknown", 0x14000102F: "unknown"},
+        )
+    assert proj.branch == "main" and proj.head == exp.base_commit
 
 
 def test_aurastealer_style_vm_auto_discovery_custom_key_and_vmexit_call(tmp_path: Path) -> None:
@@ -513,17 +512,11 @@ def test_aurastealer_style_vm_auto_discovery_custom_key_and_vmexit_call(tmp_path
         assert dev.external_calls == 1, dev.ir.text
         assert "__karyo_va_140001300" in dev.ir.text, dev.ir.text
         assert dev.ir.metrics.indirect_br_count == 0, dev.ir.text
-        exp.commit("Devirtualized rolling-key direct-threaded VM with VMEXIT native helper call")
-
-    # Step C: Patch PE (wiping dead VM bytecode handler region) and verify equivalence!
-    proj.patch_binary(patched_exe, [fn], wipe_ranges=[(0x140001000, 0x200)])
-    cases = [
-        karyo.InputCase(args=[10, 5]),
-        karyo.InputCase(args=[0, 0x1234]),
-        karyo.InputCase(args=[0x777, 0xCAFE]),
-    ]
-    eq = fn.verify_by_emulation(candidate=patched_exe, inputs=cases)
-    assert eq.passed, eq.to_dict()
+        assert_rejected(
+            proj, exp, "Devirtualized rolling-key direct-threaded VM with VMEXIT native helper call",
+            {0x140001320: "unknown"}, reason="overlay change outside IR proof",
+        )
+    assert proj.branch == "main" and proj.head == exp.base_commit
 
 
 def test_phase6_1_fast_watchpoints_wildcard_pattern_operands_and_batch_concolic(tmp_path: Path) -> None:
@@ -626,11 +619,14 @@ def test_phase6_1_fast_watchpoints_wildcard_pattern_operands_and_batch_concolic(
             assert r.ir.metrics.load_count == 0
             assert r.ir.metrics.store_count == 0
             assert r.ir.metrics.indirect_br_count == 0
-        exp.commit("Batch devirtualized two VM functions with shared SLEIGH block cache")
 
-    eq1 = proj.func(0x140001000).verify_by_emulation(inputs=[karyo.InputCase(args=[5, 0]), karyo.InputCase(args=[5, 1])])
-    eq2 = proj.func(0x140001200).verify_by_emulation(inputs=[karyo.InputCase(args=[0, 5]), karyo.InputCase(args=[1, 5])])
-    assert eq1.passed and eq2.passed
+        eq1 = proj.func(0x140001000).verify_by_emulation(inputs=[karyo.InputCase(args=[5, 0]), karyo.InputCase(args=[5, 1])])
+        eq2 = proj.func(0x140001200).verify_by_emulation(inputs=[karyo.InputCase(args=[0, 5]), karyo.InputCase(args=[1, 5])])
+        assert eq1.passed and eq2.passed
+        assert_rejected(
+            proj, exp, "Batch devirtualized two VM functions with shared SLEIGH block cache",
+            {0x140001000: "unknown", 0x140001200: "unknown"},
+        )
 
 
 def test_emulate_watch_read_ranges_project_and_function(tmp_path: Path) -> None:

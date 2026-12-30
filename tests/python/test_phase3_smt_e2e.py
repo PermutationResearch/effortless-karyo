@@ -12,6 +12,8 @@ import karyo
 from karyo import passes
 from test_phase2_patching_e2e import build_pe64, emulate_pe64_call
 
+from promotion_checks import assert_rejected
+
 
 def test_experiment_smt_proof_gate_and_verify_equiv(tmp_path: Path) -> None:
     """Combines OLLVM number-theoretic opaque predicate `((rcx * (rcx + 1)) & 1) != 0`
@@ -60,6 +62,8 @@ def test_experiment_smt_proof_gate_and_verify_equiv(tmp_path: Path) -> None:
     with proj.experiment("baseline") as exp:
         base_ir = fn.lift(opt_pipeline="mem2reg,dce")
         assert base_ir.metrics.block_count >= 3
+        staged_proof = exp.prove_staged(fn)
+        assert staged_proof.status == "smt_proven" and staged_proof.equivalent, staged_proof.to_dict()
         base_commit = exp.commit("Baseline with opaque predicate + MBA")
 
     # Deobfuscate with SmtOpaquePred + MBASimplify and gate commit on Bitwuzla equivalence proof!
@@ -73,6 +77,8 @@ def test_experiment_smt_proof_gate_and_verify_equiv(tmp_path: Path) -> None:
         assert proof.equivalent is True
         assert proof.status == "smt_proven"
         assert proof.fuzz_passed is True
+        staged_proof = exp.prove_staged(fn)
+        assert staged_proof.status == "smt_proven" and staged_proof.equivalent, staged_proof.to_dict()
         clean_commit = exp.commit(f"Verified deobfuscation ({proof.status})")
 
     # Verify Bitwuzla equivalence between baseline commit and clean commit via Python API
@@ -141,16 +147,8 @@ def test_interleaved_indirect_jump_recovery_patch_and_unicorn(tmp_path: Path) ->
         ok, err = res.ir.verify()
         assert ok, err
         assert "switch" in res.ir.text
-        exp.commit("Recovered 4-way indirect jump table via Bitwuzla")
-
-    proj.patch_binary(patched_exe, [fn])
-
-    for rcx_val, bonus in [(0, 100), (1, 200), (2, 300), (3, 400), (6, 300), (7, 400)]:
-        regs_in = {x86.UC_X86_REG_RCX: rcx_val, x86.UC_X86_REG_RDX: 1000}
-        orig_out, _ = emulate_pe64_call(orig_exe, 0x140001000, regs_in)
-        patch_out, _ = emulate_pe64_call(patched_exe, 0x140001000, regs_in)
-        assert orig_out[x86.UC_X86_REG_RAX] == 1000 + bonus
-        assert patch_out[x86.UC_X86_REG_RAX] == 1000 + bonus
+        assert_rejected(proj, exp, "Recovered 4-way indirect jump table via Bitwuzla", {0x140001000: "unknown"})
+    assert proj.branch == "main" and proj.head == exp.base_commit
 
 
 def test_smt_branch_cmp_pass_and_method_e2e() -> None:

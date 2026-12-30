@@ -2,7 +2,12 @@
 #include <karyo/project.hpp>
 #include <karyo/workspace.hpp>
 
+#include <sqlite3.h>
+
 #include <filesystem>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
 #include <fstream>
 
 TEST(WorkspaceTest, ExperimentCommitRollbackAndDiff) {
@@ -14,47 +19,57 @@ TEST(WorkspaceTest, ExperimentCommitRollbackAndDiff) {
   std::string root = ws->head_commit();
   EXPECT_EQ(ws->current_branch(), "main");
 
-  // Baseline commit
+  // An arbitrary first save cannot establish a trusted reference.
+  constexpr karyo::VA va = 0x140001000ULL;
+  const std::vector<uint8_t> bytes{1, 2, 3, 4};
   ws->begin_experiment("baseline");
-  karyo::IRMetrics m_base{4, 100, 10, 20, 10, 2, 1};
-  ws->save_function_ir(0x140001000ULL, {1, 2, 3, 4}, m_base);
-  std::string c1 = ws->commit_experiment("Baseline lift");
-  EXPECT_NE(c1, root);
-  EXPECT_EQ(ws->current_branch(), "main");
-  EXPECT_EQ(ws->head_commit(), c1);
+  ws->save_function_ir(va, bytes, karyo::IRMetrics{4, 100, 10, 20, 10, 2, 1});
 
-  // Failed experiment -> rollback restores c1 cleanly
-  ws->begin_experiment("bad_try");
-  karyo::IRMetrics m_bad{8, 250, 20, 40, 20, 5, 3};
-  ws->save_function_ir(0x140001000ULL, {9, 9, 9}, m_bad);
-  auto diff_bad = ws->diff_function(0x140001000ULL, c1);
-  EXPECT_EQ(diff_bad.insns_delta, 150);
+  // Read committed state on a separate connection while the experiment is still active.
+  auto snapshot = [&]() {
+    sqlite3* raw = nullptr;
+    const auto db_path = (tmp / "state.sqlite").string();
+    const int rc = sqlite3_open_v2(db_path.c_str(), &raw, SQLITE_OPEN_READONLY, nullptr);
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    if (rc != SQLITE_OK) throw std::runtime_error("Cannot open test database");
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT (SELECT value FROM meta WHERE key='head_commit') || ' ' || "
+        "(SELECT commit_id FROM branches WHERE name='main') || ' ' || "
+        "(SELECT count(*) FROM commits) || ' ' || (SELECT count(*) FROM function_states)";
+    if (sqlite3_prepare_v2(db.get(), sql, -1, &stmt, nullptr) != SQLITE_OK)
+      throw std::runtime_error("Cannot query test database");
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> query(stmt, sqlite3_finalize);
+    if (sqlite3_step(stmt) != SQLITE_ROW || sqlite3_column_type(stmt, 0) != SQLITE_TEXT)
+      throw std::runtime_error("Missing workspace state");
+    return std::string(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0)));
+  };
+  const auto before = snapshot();
+  ASSERT_EQ(before, root + " " + root + " 1 0");
+  std::string refusal;
+  try {
+    ws->commit_experiment("Baseline lift");
+    FAIL() << "Unchecked bytes advanced the workspace";
+  } catch (const std::runtime_error& e) {
+    refusal = e.what();
+  }
+  const auto after = snapshot();
+  ASSERT_EQ(refusal, "Promotion refused for VA 5368713216: missing trusted baseline");
+  ASSERT_EQ(after, before);
+  ASSERT_EQ(ws->head_commit(), root);
+  ASSERT_EQ(ws->current_branch(), "exp/baseline");
+  ASSERT_EQ(ws->load_function_ir(va).value(), bytes);
+  EXPECT_FALSE(ws->load_function_ir(va, root).has_value());
+  std::cout << "REJECTION_CPP " << before << " -> " << after << " " << refusal << std::endl;
+
   ws->rollback_experiment();
-  EXPECT_EQ(ws->current_branch(), "main");
-  EXPECT_EQ(ws->head_commit(), c1);
-  auto restored = ws->load_function_ir(0x140001000ULL);
-  ASSERT_TRUE(restored.has_value());
-  EXPECT_EQ(*restored, (std::vector<uint8_t>{1, 2, 3, 4}));
-
-  // Successful experiment -> commit advances main and records diff
-  ws->begin_experiment("good_deobf");
-  karyo::IRMetrics m_good{1, 12, 0, 0, 0, 0, 0};
-  ws->save_function_ir(0x140001000ULL, {5, 6, 7}, m_good);
-  auto diff_good = ws->diff_function(0x140001000ULL, c1);
-  EXPECT_EQ(diff_good.insns_delta, -88);
-  EXPECT_LT(diff_good.insns_ratio, 0.2);
-  std::string c2 = ws->commit_experiment("Deobfuscated cleanly");
-  EXPECT_EQ(ws->head_commit(), c2);
-
-  // Reopen workspace from disk and verify persistence + checkout
   ws.reset();
-  auto ws2 = karyo::Workspace::open(tmp.string());
-  EXPECT_EQ(ws2->head_commit(), c2);
-  EXPECT_EQ(ws2->load_function_metrics(0x140001000ULL)->insn_count, 12u);
-
-  ws2->checkout(c1);
-  EXPECT_EQ(ws2->load_function_metrics(0x140001000ULL)->insn_count, 100u);
-
+  auto reopened = karyo::Workspace::open(tmp.string());
+  EXPECT_EQ(reopened->current_branch(), "main");
+  EXPECT_EQ(reopened->head_commit(), root);
+  EXPECT_FALSE(reopened->load_function_ir(va).has_value());
+  EXPECT_EQ(snapshot(), before);
+  reopened.reset();
   std::filesystem::remove_all(tmp);
 }
 

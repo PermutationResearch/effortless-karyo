@@ -26,7 +26,8 @@ Karyo 将反混淆建模为一条可编程、可迭代的流水线（**x86/x64 -
 - **可组合反混淆 Pass 库（27 个 LLVM NewPM Pass）、原生 LLVM Pass 插件与 CoBRA MBA：** 将标准 LLVM 19 Pass、用户编译的原生 C++ LLVM 19 Pass 插件（`karyo.load_pass_plugin("my_pass.so")`）、原生 IR 区域切片（`ir.extract_region`）以及 Karyo 原生反混淆 Pass 自由组合，涵盖基数无关的查表合成与多数字融合（`fold_luts`）、最大不动点 Hoare 循环不变量证明（`prove_loop_invariants`）、`SF xor OF` 有符号比较还原（`flag_compare_fold`）、覆盖层常量/选择加载折叠（`overlay_fold`）、相关分支与有限集传播（`branch_cond_prop`、`finite_set_prop`）、CFF 分发器特化（`path_specialize`）、代数 MBA 化简（`mba_simplify`）、基于 Bitwuzla 的不透明谓词/分支比较/间接跳转恢复（`smt_opaque_pred`、`smt_branch_cmp`、`smt_indirect_br`）以及 Trail of Bits 的 **CoBRA** MBA 引擎（`cobra_mba`）。
 - **分层 `OverlayMap` 与快速路径 Unicorn 微模拟：** 以显式的 `Constant`/`Mutable`/`Volatile` 内存策略在原始 PE 镜像之上叠加运行时快照（解密后的字节码、脱壳后的 `.data`、已解析的 Handler 表），并配合快速路径 Unicorn 断点/观察点、TEB/PEB 初始化与通配符特征扫描（`find_pattern`）。
 - **形式化（`Bitwuzla`）与差分（`Unicorn`）验证：** 只读 Bitwuzla SMT 引擎提供对循环免疫的影响锥（Cone-of-Influence）切片与按输出等价性证明（`smt.verify_equiv`），辅以重定位 PE 上的 Unicorn 并行差分测试（`verify_by_emulation`），支持自动封送 `InputCase` 缓冲区及 ABI 检查。
-- **ASLR 安全的 bin2bin COFF 代码生成与 PE 修补：** 将化简后的 LLVM IR 直接编译为带原生重定位的 Windows COFF（`.obj`），支持 Win64/x86 ABI 适配桩、非破坏性导入表扩展（`add_imports` / `import_rewrites`）、`.pdata`/`.reloc` 更新以及原地（`wipe_ranges`）或 `.karyo` 节区跳转修补。
+- **ASLR 安全的 bin2bin COFF 代码生成与 PE 修补：** 将化简后的 LLVM IR 直接编译为带原生重定位的 Windows COFF（`.obj`），支持 Win64/x86 ABI 适配桩、非破坏性导入表扩展（`add_imports` / `import_rewrites`）、`.pdata`/`.reloc` 更新以及原地（`wipe_ranges`）或 `.karyo` 节区跳转修补。`patch_binary(..., seh={orig_va: SehSpec(...)})` 可为重建函数写入 Win64 C 作用域表异常元数据（`__C_specific_handler`）。
+- **Win64 异常处理：** `proj.seh_info(va)` 读取 `UNWIND_INFO`、C 作用域表、MSVC C++ `FuncInfo` 与 LSDA 调用点；x64 `proj.emulate` 通过 `.pdata` C 作用域表分发 CPU 异常（`int3`、除零、非法指令、访问违例），执行 `__except` 过滤器/目标与 `__finally` funclet，并通过 `EmulationResult.exceptions` 返回记录。
 
 ### 快速开始
 
@@ -70,7 +71,7 @@ Skill 文档包含了供智能体使用 **Karyo** 的完整说明（包括如何
 
 **Karyo** 目前为实验性软件，与任何软件一样难免存在缺陷。欢迎通过 [GitHub Issues](https://github.com/eversinc33/Karyo/issues) 反馈 Bug 或提出功能建议，提交时请尽量附上最小复现用例（或样本），并让你的智能体生成一份问题摘要。
 
-使用 Karyo 仍然需要一点动手能力和可用的 AI 订阅。作者仅支持恶意软件分析用途——其他用途（DRM、反作弊、其他商业加壳/保护软件）相关请求将被忽略。
+使用 Karyo 仍然需要一点动手能力和可用的 AI 订阅。
 
 另外，如果你在意安全性，请在虚拟机中运行 Karyo。作为一个约 50k LoC、由 LLM 生成的项目，请默认存在内存破坏类漏洞，理论上可能在提升器中触发代码执行。
 
