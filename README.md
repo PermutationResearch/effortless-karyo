@@ -21,6 +21,7 @@ Karyo models deobfuscation as a programmable, iterative pipeline (**x86/x64 -> S
 
 - **Agent-First Python API:** Write concise, typed Python scripts directly against the in-process C++20 core (`import karyo`), paired with a ready-to-use agent playbook in [`skills/karyo/SKILL.md`](skills/karyo/SKILL.md).
 - **Transactional Workspace:** Every transformation runs inside an explicit `experiment()` branch with automatic IR metrics diffs, snapshots, `commit`, and `rollback`—built for iterative, trial-and-verify agent workflows.
+- **Source-Language First Pass:** `proj.detect_source_languages()` / `fn.detect_language()` returns probable per-region language and compiler hints with confidence and evidence (imports, exports, sections, strings, SEH metadata, mangled names, and disassembly references) before lifting; explicitly heuristic, not proof.
 - **Pure-P-Code Concolic Explorer & Direct-SSA Lifter:** Explores obfuscated functions and VMs purely at the SLEIGH P-Code level using a hash-consed expression DAG (`ValueGraph`), copy-on-write byte-granular state (`EvalState`), finite-domain/`KnownBits` reasoning (`ValueFacts`), and staged topological diamond/loop joins—then emits clean SSA LLVM IR in a single pass with zero register-alloca bloat. Supports configurable `NodeKey`/VPC tracking, programmable call boundaries and incremental `ConcolicSession.resume()` for interactive indirect-jump resolution.
 - **Layered `OverlayMap` & Fast-Path Unicorn Micro-Emulation:** Layer runtime snapshots (decrypted bytecode, unpacked `.data`, resolved handler tables) with explicit `Constant`/`Mutable`/`Volatile` memory policies on top of the PE image, driven by fast-path Unicorn breakpoints, watchpoints, TEB/PEB setup, and wildcard pattern scanning (`find_pattern`).
 - **Formal (`Bitwuzla`) & Differential (`Unicorn`) Verification:** Read-only Bitwuzla SMT engine with loop-immune Cone-of-Influence slicing and per-output equivalence proofs (`smt.verify_equiv`), complemented by side-by-side relocated-PE Unicorn differential testing (`verify_by_emulation`) with auto-marshaled `InputCase` buffers, ABI checks, and replay instruction-coverage reporting (`fully_covered`, `coverage_percent`).
@@ -33,6 +34,7 @@ Karyo models deobfuscation as a programmable, iterative pipeline (**x86/x64 -> S
 ### Getting started
 
 #### 1. Build the Docker image
+- **REVA bridge:** `integrations/reva/karyo_mcp.py` exposes Karyo's PE lifting, SEH, patching and replay tools to [REVA](https://github.com/EynaExp/reva) as an optional stdio MCP server; build `karyo:latest` from the Dockerfile, then enable the **Karyo** preset in REVA's Admin → MCP servers.
 
 Karyo bundles LLVM 19 (including `g++` and `llvm-19-dev` for compiling custom native LLVM pass plugins), LIEF, Zydis, Unicorn, Bitwuzla, SLEIGH, and CoBRA inside a single Docker image so there are no host dependency issues:
 

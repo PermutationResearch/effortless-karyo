@@ -905,6 +905,21 @@ void Workspace::save_function_ir(VA va, const std::vector<uint8_t>& bitcode, con
   }
 }
 
+void Workspace::discard_function_ir(VA va) {
+  exec_sql(impl_->db, "BEGIN IMMEDIATE;");
+  try {
+    StmtGuard g;
+    prepare_sql(impl_->db, "DELETE FROM working_states WHERE va = ?", &g.stmt);
+    sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(va));
+    step_done(impl_->db, g.stmt);
+    exec_sql(impl_->db, "COMMIT;");
+  } catch (...) {
+    rollback_quietly(impl_->db);
+    throw;
+  }
+  impl_->proofs.erase(va);
+}
+
 std::optional<std::vector<uint8_t>> Workspace::load_function_ir(VA va, const std::string& commit_ref) const {
   std::string hash;
   if (commit_ref.empty()) {

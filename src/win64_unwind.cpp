@@ -90,6 +90,24 @@ bool is_reg(const ZydisDecodedOperand& op, ZydisRegister reg) {
   return op.type == ZYDIS_OPERAND_TYPE_REGISTER && op.reg.value == reg;
 }
 
+// A `jmp` thunk (VMProtect/import/detour trampoline) overwrites the original
+// prologue bytes while leaving the original `.pdata` UNWIND_INFO row behind.
+// Its metadata can no longer describe the current prologue, but the record
+// itself is still structurally valid. Treat it as opaque rather than rejecting
+// the whole binary.
+bool is_jmp_thunk(const std::vector<uint8_t>& code) {
+  if (code.empty()) return false;
+  ZydisDecoder decoder;
+  if (ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64))) {
+    ZydisDecodedInstruction ins{};
+    ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT]{};
+    if (ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, code.data(), code.size(), &ins, args))) {
+      return ins.mnemonic == ZYDIS_MNEMONIC_JMP;
+    }
+  }
+  return false;
+}
+
 std::vector<Operation> decode(const std::vector<uint8_t>& code, unsigned length, int frame,
                               VA start, VA stack_probe) {
   ZydisDecoder decoder;
@@ -277,7 +295,9 @@ void check_unwind(const PEImage& image, const PDataEntry& row, VA stack_probe) {
   if (flags) require(image.is_executable(image.image_base() + word(*info, slots_end)), "invalid handler address");
   const auto code = image.read(row.start_va, std::min<VA>(length + 15, row.end_va - row.start_va));
   require(code.has_value(), "unmapped prologue");
-  require(read_slots(*info) == decode(*code, length, (*info)[3] & 15, row.start_va, stack_probe),
+  const auto expected = read_slots(*info);
+  if (is_jmp_thunk(*code)) return;
+  require(expected == decode(*code, length, (*info)[3] & 15, row.start_va, stack_probe),
           "metadata disagrees with prologue");
 }
 

@@ -98,7 +98,14 @@ from .types import (
     loaded_pass_plugins,
     lookup_win32_api,
 )
-from . import passes, replay, seh, smt
+from . import language, passes, replay, seh, smt
+from .language import (
+    RegionLanguageGuess,
+    SourceLanguageGuess,
+    SourceLanguageReport,
+    detect_function_language,
+    detect_source_languages,
+)
 from .seh import SehScope, SehSpec
 from .pe_cleanup import PeCleanupReport, clean_pe, pe_checksum
 from .replay import (
@@ -171,6 +178,7 @@ __all__ = [
     "PassPluginInfo",
     "PatchedFunctionRecord",
     "PeCleanupReport",
+    "RegionLanguageGuess",
     "PatchReport",
     "PDataCalleeInfo",
     "PDataEntry",
@@ -184,6 +192,8 @@ __all__ = [
     "ShiftSample",
     "SehScope",
     "SehSpec",
+    "SourceLanguageGuess",
+    "SourceLanguageReport",
     "StateExpr",
     "StaticCallGraph",
     "TaintedBranchSite",
@@ -207,7 +217,10 @@ __all__ = [
     "cobra_simplify",
     "create",
     "clean_pe",
+    "detect_function_language",
+    "detect_source_languages",
     "from_raw_code",
+    "language",
     "load_pass_plugin",
     "loaded_pass_plugins",
     "lookup_win32_api",

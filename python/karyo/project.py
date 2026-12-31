@@ -791,6 +791,11 @@ class Project:
         va = fn.va if isinstance(fn, Function) else int(fn)
         return self._handle.differential_test_patched(va, str(patched_pe_path), num_vectors)
 
+    def detect_source_languages(self, *, max_functions: Optional[int] = None):
+        """Cheap first-pass probable source-language report for every known function."""
+        from .language import detect_source_languages
+        return detect_source_languages(self, max_functions=max_functions)
+
 
 def create(
     binary_path: Union[str, Path],

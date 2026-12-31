@@ -34,3 +34,4 @@ fuzz_crashes*/
 *.dll
 examples/**/*.json
 docs/bugs.md
+.cache/

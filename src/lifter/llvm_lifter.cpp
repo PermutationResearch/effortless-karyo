@@ -1,6 +1,8 @@
 #include "lifter_internal.hpp"
 
 #include <karyo/abi_spec.hpp>
+#include <karyo/disasm.hpp>
+#include <karyo/func_summary.hpp>
 #include <karyo/iat_binding.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
@@ -710,8 +712,26 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
 
   // Helpers for minimal Karyo intrinsics
   auto get_call_helper = [&](const std::string& sym) -> llvm::FunctionCallee {
-    auto* cty = llvm::FunctionType::get(iptr_ty, {iptr_ty, iptr_ty, iptr_ty, iptr_ty}, false);
-    return mod.getOrInsertFunction(sym, cty);
+    return mod.getOrInsertFunction(
+        sym, llvm::FunctionType::get(iptr_ty, {iptr_ty, iptr_ty, iptr_ty, iptr_ty}, false));
+  };
+  auto get_direct_call_helper = [&](const std::string& sym, unsigned extra_stack_args) -> llvm::FunctionCallee {
+    std::vector<llvm::Type*> params(4 + extra_stack_args, iptr_ty);
+    return mod.getOrInsertFunction(sym, llvm::FunctionType::get(iptr_ty, params, false));
+  };
+  std::unordered_map<VA, int> direct_stack_arg_cache;
+  std::unique_ptr<Disassembler> summary_disasm;
+  auto direct_call_stack_args = [&](VA target) -> int {
+    if (arch_ != Arch::X86_64 || !mem.is_mapped(target, 1)) return 0;
+    if (auto it = direct_stack_arg_cache.find(target); it != direct_stack_arg_cache.end()) return it->second;
+    if (!summary_disasm) summary_disasm = std::make_unique<Disassembler>(arch_);
+    auto sum = summarize_function(*summary_disasm, mem, target);
+    int n = (sum.analyzed && sum.x64_max_stack_args.has_value())
+                ? std::min(*sum.x64_max_stack_args, 32)
+                : 0;
+    if (n < 0) n = 0;
+    direct_stack_arg_cache.emplace(target, n);
+    return n;
   };
   auto get_indirect_call_helper = [&]() -> llvm::FunctionCallee {
     return intrinsics::get_or_insert_call_indirect(mod, ptr_bits);
@@ -1405,7 +1425,24 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
               llvm::Value* a1 = load_arg(arch_ == Arch::X86_64 ? "RDX" : "EDX");
               llvm::Value* a2 = load_arg(arch_ == Arch::X86_64 ? "R8" : "EAX");
               llvm::Value* a3 = load_arg(arch_ == Arch::X86_64 ? "R9" : "EBX");
-              llvm::Value* rv = builder.CreateCall(get_call_helper(sym.str()), {a0, a1, a2, a3});
+              std::vector<llvm::Value*> call_args{a0, a1, a2, a3};
+              const int stack_args = direct_call_stack_args(target);
+              if (stack_args > 0) {
+                if (auto* sp_cr = find_reg(reg_by_name, sp_reg_name(arch_))) {
+                  // SLEIGH has already pushed the return address for CPUI_CALL, so the
+                  // Win64 fifth argument sits at [RSP + 0x28 + 8*i] (caller slot +0x20).
+                  llvm::Value* sp_v = builder.CreateLoad(iptr_ty, sp_cr->alloca);
+                  for (int i = 0; i < stack_args; ++i) {
+                    llvm::Value* addr_i = builder.CreateAdd(
+                        sp_v, llvm::ConstantInt::get(iptr_ty, 0x28 + 8ull * static_cast<uint64_t>(i)));
+                    llvm::Value* ptr_i = builder.CreateIntToPtr(addr_i, target_ptr_ty);
+                    llvm::Value* val_i = builder.CreateAlignedLoad(i64_ty, ptr_i, llvm::Align(1));
+                    call_args.push_back(coerce_int(val_i, ptr_bits));
+                  }
+                }
+              }
+              llvm::Value* rv = builder.CreateCall(
+                  get_direct_call_helper(sym.str(), static_cast<unsigned>(call_args.size() - 4)), call_args);
               if (auto* ret_cr = find_reg(reg_by_name, ret_reg_name(arch_))) {
                 builder.CreateStore(rv, ret_cr->alloca);
               }

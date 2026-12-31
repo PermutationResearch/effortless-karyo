@@ -82,6 +82,11 @@ for entry in proj.triage(limit=5):
     print(entry.to_dict())
 
 fn = proj.func(0x140001000)  # by VA or function name
+
+# First-pass probable source-language hints (cheap, before lifting; evidence-based, not proof)
+langs = proj.detect_source_languages()
+print(langs.binary.to_dict())        # language/compiler/confidence/evidence
+print(fn.detect_language().to_dict())  # per-function code region
 print(fn.cfg().outline())
 ```
 

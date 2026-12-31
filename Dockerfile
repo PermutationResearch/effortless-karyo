@@ -72,6 +72,7 @@ COPY --from=builder /opt/karyo/python /opt/karyo/python
 COPY --from=builder /opt/karyo/third_party/sleigh/specs /opt/karyo/third_party/sleigh/specs
 COPY --from=builder /opt/karyo/examples /opt/karyo/examples
 COPY --from=builder /opt/karyo/tests/python /opt/karyo/tests/python
+COPY --from=builder /opt/karyo/integrations /opt/karyo/integrations
 COPY --from=builder /opt/karyo/pyproject.toml /opt/karyo/pyproject.toml
 
 ENV PYTHONPATH="/opt/karyo/build/python:/opt/karyo/python"

@@ -3359,6 +3359,13 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("wipe_ranges") = std::nullopt, nb::arg("extra_symbols") = std::nullopt,
           nb::arg("add_imports") = std::nullopt, nb::arg("raw_patches") = nb::none(),
           nb::arg("import_rewrites") = std::nullopt, nb::arg("seh") = nb::none())
+      .def(
+          "patch_binary_bytes",
+          [](karyo::Project& p, const std::vector<karyo::VA>& vas, bool use_raw_shim) {
+            auto [report, bytes] = p.patch_binary_bytes(vas, use_raw_shim);
+            return nb::make_tuple(report, nb::bytes(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+          },
+          nb::arg("function_vas"), nb::arg("use_raw_state_shim") = false)
       // Workspace & Experiments
       .def_prop_ro("current_branch", [](karyo::Project& p) { return py_str_lossy(p.workspace().current_branch()); })
       .def_prop_ro("head_commit", [](karyo::Project& p) { return py_str_lossy(p.workspace().head_commit()); })
@@ -3402,6 +3409,10 @@ NB_MODULE(_karyo_native, m) {
             p.workspace().save_function_ir(va, mod.to_bitcode(), mod.metrics());
           },
           nb::arg("va"), nb::arg("module"))
+      .def(
+          "discard_ir",
+          [](karyo::Project& p, karyo::VA va) { p.workspace().discard_function_ir(va); },
+          nb::arg("va"))
       .def(
           "load_ir",
           [](karyo::Project& p, karyo::VA va, const std::string& ref) -> std::shared_ptr<karyo::LiftedModule> {

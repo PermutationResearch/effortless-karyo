@@ -317,3 +317,23 @@ def test_chained_unwind_rejects_and_x86_32_promotes(tmp_path: Path) -> None:
     emu = patched32.emulate(0x401000)
     assert emu.halted_cleanly, emu.error
     assert emu.final_regs["eax"] == 42
+
+
+def test_jmp_thunk_stale_unwind_metadata_commits(tmp_path: Path) -> None:
+    """A `jmp` thunk overwrites its original prologue but its `.pdata` row may remain;
+    commit must accept the structurally valid record instead of rejecting the patch."""
+    code = bytearray(b"\xCC" * 0x400)
+    code[:6] = b"\xE9\x00\x00\x00\x00\xC3"  # jmp +0; ret
+    image = bytearray(_build_pe64_with_reloc_and_pdata(
+        bytes(code), b"\x00" * 0x200, pdata_entries=[(0x1000, 0x1010, 0x2010)], pdata_rva=0x1800
+    ))
+    image[0x1010:0x1014] = bytes([1, 0, 0, 0])
+    exe = tmp_path / "jmp_thunk.exe"
+    exe.write_bytes(image)
+    va = 0x140001000
+    proj = karyo.create(exe, tmp_path / "jmp_thunk_ws")
+    with proj.experiment("jmp_thunk") as exp:
+        proj.func(va).lift(raw_state_abi=True)
+        proof = exp.prove_staged(va)
+        assert proof.status == "smt_proven" and proof.equivalent, proof.to_dict()
+        exp.commit("jmp_thunk")

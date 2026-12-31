@@ -213,6 +213,11 @@ class Project {
                            bool use_raw_state_shim = false, const std::vector<std::pair<VA, size_t>>& wipe_ranges = {},
                            const std::unordered_map<std::string, VA>& extra_symbols = {},
                            const PatchExtras& extras = {});
+  /// Same as `patch_binary` but returns the patched PE image bytes in memory (report.output_path == "<memory>").
+  std::pair<PatchReport, std::vector<uint8_t>> patch_binary_bytes(
+      const std::vector<VA>& function_vas, bool use_raw_state_shim = false,
+      const std::vector<std::pair<VA, size_t>>& wipe_ranges = {},
+      const std::unordered_map<std::string, VA>& extra_symbols = {}, const PatchExtras& extras = {});
 
  private:
   Project() = default;

@@ -690,6 +690,7 @@ def main() -> None:
                     pop_cache=pop_cache,
                 )
             except Exception as exc:
+                proj._handle.discard_ir(va)
                 print(f"  [!] {va:#x}: skipped ({exc})")
                 continue
 
@@ -699,6 +700,7 @@ def main() -> None:
                 try:
                     ir.emit_coff()
                 except Exception as exc:
+                    fn.discard_ir()
                     msg = str(exc).splitlines()[0]
                     print(f"  [!] {va:#x} [{mode}]: lifted ({ir.metrics.block_count} blks) but not COFF-ready ({msg})")
                     continue

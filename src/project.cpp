@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <deque>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <set>
@@ -1241,9 +1242,10 @@ StaticCallGraph Project::call_graph(VA root_va, uint32_t max_depth, size_t max_n
   return graph;
 }
 
-PatchReport Project::patch_binary(const std::string& output_pe_path, const std::vector<VA>& function_vas,
-                                  bool use_raw_state_shim, const std::vector<std::pair<VA, size_t>>& wipe_ranges,
-                                  const std::unordered_map<std::string, VA>& extra_symbols, const PatchExtras& extras) {
+std::pair<PatchReport, std::vector<uint8_t>> Project::patch_binary_bytes(
+    const std::vector<VA>& function_vas, bool use_raw_state_shim,
+    const std::vector<std::pair<VA, size_t>>& wipe_ranges,
+    const std::unordered_map<std::string, VA>& extra_symbols, const PatchExtras& extras) {
   if (image_->path() == "<raw>" || image_->path() == "<memory>") {
     throw std::runtime_error("Project::patch_binary requires a file-backed PE binary");
   }
@@ -1283,13 +1285,28 @@ PatchReport Project::patch_binary(const std::string& output_pe_path, const std::
     specs.push_back(std::move(ps));
   }
 
-  auto report = PEPatcher::patch_pe_file(image_->path(), specs, output_pe_path, extra_symbols, wipe_ranges, extras);
+  auto [report, bytes] = PEPatcher::patch_pe_to_memory(image_->raw_bytes(), specs, extra_symbols, wipe_ranges, extras);
   std::vector<std::pair<VA, uint32_t>> patch_sizes;
   patch_sizes.reserve(report.functions.size());
   for (const auto& fn : report.functions) {
     patch_sizes.emplace_back(fn.original_va, fn.code_size);
   }
   workspace_->record_patch_metrics(patch_sizes, report.karyo_section_size);
+  return {std::move(report), std::move(bytes)};
+}
+
+PatchReport Project::patch_binary(const std::string& output_pe_path, const std::vector<VA>& function_vas,
+                                  bool use_raw_state_shim, const std::vector<std::pair<VA, size_t>>& wipe_ranges,
+                                  const std::unordered_map<std::string, VA>& extra_symbols, const PatchExtras& extras) {
+  auto [report, built_bytes] = patch_binary_bytes(function_vas, use_raw_state_shim, wipe_ranges, extra_symbols, extras);
+  report.output_path = output_pe_path;
+  std::ofstream ofs(output_pe_path, std::ios::binary | std::ios::trunc);
+  if (!ofs) {
+    throw std::runtime_error("PEPatcher: could not open output path for writing: " + output_pe_path);
+  }
+  if (!built_bytes.empty()) {
+    ofs.write(reinterpret_cast<const char*>(built_bytes.data()), static_cast<std::streamsize>(built_bytes.size()));
+  }
   return report;
 }
 

@@ -64,6 +64,11 @@ class Function:
         """Win64 unwind/SEH metadata for this function, if its `.pdata` row is present."""
         return self._project.seh_info(self.va, overlay=overlay)
 
+    def detect_language(self) -> Any:
+        """Probable source language for this code region from cheap static evidence."""
+        from .language import detect_function_language
+        return detect_function_language(self._project, self)
+
     def lift(
         self,
         overlay: Optional[OverlayMap] = None,
@@ -110,6 +115,10 @@ class Function:
             raise ValueError(f"replace_ir received invalid LLVM IR: {err}")
         self._project._handle.save_ir(self.va, mod_handle)
         return LiftedIR(mod_handle, project=self._project, va=self.va)
+
+    def discard_ir(self) -> None:
+        """Discard any staged IR edit for this function (reverts to HEAD on commit)."""
+        self._project._handle.discard_ir(self.va)
 
     def compile_coff(
         self,

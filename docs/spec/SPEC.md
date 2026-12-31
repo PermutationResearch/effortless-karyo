@@ -102,6 +102,7 @@ karyo_base
 - **Zydis sweep:** Seeded from entry point, exports, `.pdata` (`(start_va, end_va, unwind_va)`), and direct calls; `decode_one` populates structured `OperandInfo`.
 - **Formatting & scanning:** `format_disassembly`/`format_cfg_disassembly` (`show_disassembly`); `OverlayMap::find_bytes` & `find_pattern` (`?`/`??` wildcards).
 - **Triage & CFG loop:** Metrics (cyclomatic complexity, indirect jumps, block variance, dispatcher score, bitwise density). Unresolved indirect transfers are recorded in `CFG::unresolved_indirect_blocks` (`BasicBlock::has_indirect_branch`) and resolved via LLVM, SMT, or Unicorn.
+- **Source-language first pass:** `karyo.detect_source_languages(proj)` / `proj.detect_source_languages()` emits a binary-level and per-function `SourceLanguageGuess` (`language`, `compiler`, `confidence`, `evidence`) from imports, exports, section names, runtime strings, SEH metadata, symbol mangling, and per-function disassembly references; `fn.detect_language()` classifies one region. It is a cheap heuristic hint, not proof.
 
 ### 4.3 Lifting Pipeline: x86 → SLEIGH P-Code → Clean LLVM IR
 Single semantic source of truth: **SLEIGH P-Code → Pre-LLVM Normalization → LLVM IR → Bitwuzla SMT**.

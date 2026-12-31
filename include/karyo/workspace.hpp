@@ -71,6 +71,8 @@ class Workspace {
   // Per-function versioned artifacts (scoped to current commit / working state)
   void save_function_ir(VA va, const std::vector<uint8_t>& bitcode, const IRMetrics& metrics);
   std::optional<std::vector<uint8_t>> load_function_ir(VA va, const std::string& commit_ref = "") const;
+  /// Discards any staged working-state IR edit for `va` (reverts to HEAD on commit).
+  void discard_function_ir(VA va);
   std::optional<IRMetrics> load_function_metrics(VA va, const std::string& commit_ref = "") const;
 
   void save_function_overlay(VA va, const OverlayMap& overlay);
