@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 import karyo
-from karyo import passes
 
 from promotion_checks import assert_rejected
 

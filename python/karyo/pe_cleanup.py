@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 _DIR_EXPORT = 0
 _DIR_IMPORT = 1
@@ -309,7 +309,7 @@ def clean_pe(
     buf = bytearray(raw)
     hdr = _PeHeader(buf)
     all_sections = hdr.sections()
-    by_name = {}
+    by_name: Dict[str, List[_Section]] = {}
     for s in all_sections:
         by_name.setdefault(s.name, []).append(s)
     erase: List[_Section] = []
@@ -366,7 +366,7 @@ def clean_pe(
     overlay = b""
     overlay_old_off = 0
     if section_end_old < len(buf):
-        overlay = buf[section_end_old:]
+        overlay = bytes(buf[section_end_old:])
         overlay_old_off = section_end_old
         overlay_start_new = len(out)
         out += overlay

@@ -205,7 +205,6 @@ def test_lumma_style_opt_block_cff_opaque_and_6th_stack_arg(tmp_path: Path) -> N
     struct.pack_into("<i", text, p_to_opt2, off_opt - (p_to_opt2 + 4))
 
     exe_path = tmp_path / "lumma_opt.exe"
-    patched_path = tmp_path / "lumma_opt_clean.exe"
     ws_dir = tmp_path / "lumma_opt.karyo"
     exe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 0x100))
 

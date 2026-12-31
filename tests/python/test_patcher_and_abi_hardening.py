@@ -379,7 +379,6 @@ def test_concolic_smt_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> N
         or "mul i64" in res.ir.text
     )
 
-    patched = tmp_path / "smt_switch.patched.exe"
     with proj.experiment("sw") as exp:
         r2 = proj.explore_concolic(
             karyo.ConcolicConfig(
@@ -1591,8 +1590,8 @@ def test_aslr_rebase_no_corrupted_int_constants_and_indexed_tables_relocated(tmp
     exe.write_bytes(_build_pe32_with_reloc(bytes(text), data))
 
     proj = karyo.create(exe, tmp_path / "ws_aslr")
-    fn1 = proj.add_function(0x00401000, name="tbl_fn")
-    fn2 = proj.add_function(0x00401040, name="hash_fn")
+    proj.add_function(0x00401000, name="tbl_fn")
+    proj.add_function(0x00401040, name="hash_fn")
 
     def make_cfg(va: int, nm: str) -> karyo.ConcolicConfig:
         return karyo.ConcolicConfig(

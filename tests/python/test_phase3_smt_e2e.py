@@ -128,7 +128,6 @@ def test_interleaved_indirect_jump_recovery_patch_and_unicorn(tmp_path: Path) ->
     jtable = struct.pack("<4Q", 0x140001030, 0x140001040, 0x140001050, 0x140001060)
 
     orig_exe = tmp_path / "jtable.exe"
-    patched_exe = tmp_path / "jtable_patched.exe"
     ws_dir = tmp_path / "jtable.karyo"
     orig_exe.write_bytes(build_pe64(bytes(text), jtable))
 

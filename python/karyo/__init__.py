@@ -98,7 +98,7 @@ from .types import (
     loaded_pass_plugins,
     lookup_win32_api,
 )
-from . import language, passes, replay, seh, smt
+from . import language, passes, replay, smt
 from .language import (
     RegionLanguageGuess,
     SourceLanguageGuess,

@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 
 @dataclass(frozen=True)
@@ -483,7 +483,7 @@ def detect_source_languages(project: Any, *, max_functions: Optional[int] = None
         scores = _function_scores(project, fn, global_scores, iat_targets, image_lo, image_hi, info=info)
         va, end_va = _function_bounds(project, fn, info, all_funcs)
         regions.append(
-            scores.finish(va=va, end_va=end_va, name=str(getattr(fn, "name", "") or ""), region=True)
+            cast(RegionLanguageGuess, scores.finish(va=va, end_va=end_va, name=str(getattr(fn, "name", "") or ""), region=True))
         )
     return SourceLanguageReport(binary=binary, regions=tuple(regions))
 
@@ -505,7 +505,7 @@ def detect_function_language(project: Any, fn_or_va: Any) -> RegionLanguageGuess
         info = None
     scores = _function_scores(project, fn, global_scores, iat_targets, image_lo, image_hi, info=info)
     va, end_va = _function_bounds(project, fn, info, all_funcs)
-    return scores.finish(va=va, end_va=end_va, name=str(getattr(fn, "name", "") or ""), region=True)
+    return cast(RegionLanguageGuess, scores.finish(va=va, end_va=end_va, name=str(getattr(fn, "name", "") or ""), region=True))
 
 
 __all__ = [

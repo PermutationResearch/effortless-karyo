@@ -9,7 +9,7 @@ site has a landing pad.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 MAX_ENTRIES = 0x10000
 MAX_SCOPES = 0x1000
@@ -333,7 +333,7 @@ def read_unwind_info(project: Any, unwind_va: int, *, overlay: Any = None) -> Op
     frame_off = (frame >> 4) * 16
     codes_end = 4 + 4 * ((count + 1) // 2)
     try:
-        raw = r.read(unwind_va, codes_end)
+        r.read(unwind_va, codes_end)
     except Exception:
         return None
     codes: List[UnwindCode] = []
@@ -558,7 +558,8 @@ def _read_cxx_fourth(r: _Reader, table_va: int, function_va: int, function_end: 
         header = cur.take_u8()
     except Exception:
         return None
-    has = lambda bit: bool(header & bit)
+    def has(bit):
+        return bool(header & bit)
     if has(0x80) or not has(0x08 | 0x40):
         return None
     try:
@@ -634,7 +635,8 @@ def _read_packed_catches(r: _Reader, va: int, out: List[CxxCatch]) -> bool:
         return False
     for _ in range(count):
         header = cur.take_u8()
-        has = lambda bit: bool(header & bit)
+        def has(bit):
+            return bool(header & bit)
         if has(0xC0):
             return False
         c = CxxCatch(code_va=0)
@@ -807,7 +809,6 @@ def read_call_sites(data: bytes, function_size: int) -> Optional[CallSiteTable]:
 
 
 def read_function_info(project: Any, va: int, *, overlay: Any = None) -> Optional["FunctionSehInfo"]:
-    base = int(project.image_base)
     row = None
     for entry in project.pdata_entries:
         if entry.start_va <= va < entry.end_va or entry.start_va == va:

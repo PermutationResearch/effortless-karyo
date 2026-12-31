@@ -8,8 +8,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 
 def _tiny_pe() -> bytes:
     pe = bytearray(0x1000)

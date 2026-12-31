@@ -172,7 +172,6 @@ def build_reg_table_vm_with_branch() -> tuple[bytes, bytes]:
 def test_register_table_vm_with_virtual_branch_devirtualization(tmp_path: Path) -> None:
     text, rdata = build_reg_table_vm_with_branch()
     orig_exe = tmp_path / "reg_vm.exe"
-    patched_exe = tmp_path / "reg_vm_devirt.exe"
     ws_dir = tmp_path / "reg_vm.karyo"
     orig_exe.write_bytes(build_pe64_three_sections(text, rdata))
 
@@ -270,7 +269,6 @@ def test_encrypted_unpacking_bytecode_vm_devirtualization(tmp_path: Path) -> Non
         struct.pack_into("<i", text, pos, dst - (pos + 4))
 
     orig_exe = tmp_path / "enc_vm.exe"
-    patched_exe = tmp_path / "enc_vm_devirt.exe"
     ws_dir = tmp_path / "enc_vm.karyo"
     orig_exe.write_bytes(build_pe64_three_sections(bytes(text), enc_bc))
 
@@ -448,7 +446,6 @@ def test_aurastealer_style_vm_auto_discovery_custom_key_and_vmexit_call(tmp_path
 
     data = b"\x00" * 0x300
     orig_exe = tmp_path / "aura_vm.exe"
-    patched_exe = tmp_path / "aura_vm_clean.exe"
     ws_dir = tmp_path / "aura_vm.karyo"
     orig_exe.write_bytes(build_pe64_three_sections(bytes(text), bytes(rdata), data))
 

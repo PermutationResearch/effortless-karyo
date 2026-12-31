@@ -33,7 +33,7 @@ REG_BY_NUM = {v: k for k, v in NONVOL_REGS.items()}
 def decode_unwind_info(info: bytes) -> tuple[int, list[tuple[int, int, int, int]]]:
     """Return (prolog_size, code tuples) for version-1 Win64 UNWIND_INFO."""
     assert len(info) >= 4
-    vf, prolog, count, frame = info[0], info[1], info[2], info[3]
+    vf, prolog, count, _frame = info[0], info[1], info[2], info[3]
     assert (vf & 7) == 1, f"unexpected unwind version {vf & 7}"
     raw = info[4:4 + count * 2]
     assert len(raw) == count * 2
@@ -263,7 +263,7 @@ def test_generated_function_unwind_matches_emitted_prologue(tmp_path: Path) -> N
         assert proof.status == "smt_proven" and proof.equivalent, proof.to_dict()
         exp.commit("gen")
     out = tmp_path / "gen_out.exe"
-    rep = proj.patch_binary(out, [va], wipe_ranges=[(base + 0x1100, base + 0x1380)])
+    proj.patch_binary(out, [va], wipe_ranges=[(base + 0x1100, base + 0x1380)])
     patched = karyo.create(out, tmp_path / "gen_out_ws", discover_functions=False)
     generated = [e for e in patched.pdata_entries if e.start_va >= base + 0x1100]
     assert generated, patched.pdata_entries

@@ -7,7 +7,8 @@ Semantics are 64-bit cells, not standard C; derive expectations from emulating
 the emitted binary (or the explicit corpus_inputs/corpus_returns below).
 """
 from __future__ import annotations
-import re, struct
+import re
+import struct
 from dataclasses import dataclass
 
 LOAD_VA = 0x400000
@@ -82,7 +83,7 @@ class Parser:
         return ptr
 
     def func(self):
-        ptr=self.type_tokens()
+        self.type_tokens()
         name=self.eat(kind='id').val
         self.eat('(')
         params=[]
@@ -380,16 +381,16 @@ class FuncGen:
             self.calls.append(pos)
             return
         if k=='bin':
-            op,l,r=node[1],node[2],node[3]
+            op, left, right = node[1], node[2], node[3]
             # pointer arithmetic `ptr + int` / `ptr - int`: scale by 8
-            if op in ('+','-') and self.type_of(l)=='ptr' and self.type_of(r)=='int':
-                self.gen_expr(l); self.push_rax()
-                self.gen_expr(r); self.a.e('48c1e003')  # *8
+            if op in ('+','-') and self.type_of(left)=='ptr' and self.type_of(right)=='int':
+                self.gen_expr(left); self.push_rax()
+                self.gen_expr(right); self.a.e('48c1e003')  # *8
                 self.a.e('4889c1'); self.pop_rax()
                 self.a.e(BIN[op]); return
             # short-circuit for && || is omitted: both sides are evaluated (snippets are side-effect free)
-            self.gen_expr(l); self.push_rax()
-            self.gen_expr(r); self.a.e('4889c1'); self.pop_rax()
+            self.gen_expr(left); self.push_rax()
+            self.gen_expr(right); self.a.e('4889c1'); self.pop_rax()
             if op in CC:
                 self.a.e('4839c8'); self.a.e('0f'+CC[op]+'c0'); self.a.e('0fb6c0'); return
             if op in BIN:
